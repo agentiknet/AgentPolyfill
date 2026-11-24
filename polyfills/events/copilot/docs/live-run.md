@@ -99,6 +99,18 @@ model read the ticket that came while it was closed:
   … "eventId": "evt_while_closed", … "data": { "id": "T-2", "title": "Came while closed", "priority": "high" } …
 ```
 
+**5. Switched off mid-session.** In a new session, after a watch was set as in
+step 2, `/mcp disable tickets` was typed at the prompt:
+
+```
+● MCP server "tickets" has been disabled.
+```
+
+The extension let the server go (its log:
+`tickets: Copilot no longer uses it in this session; its watches stop and wait until a session has it again`).
+A ticket appended to the feed afterwards woke nothing: the stand-in model's
+log shows no `[mcp-events]` message and no `get_event` after the disable.
+
 ## Also seen in the same build
 
 - `copilot -p` loads the plugin's extension and runs its tools; the session
