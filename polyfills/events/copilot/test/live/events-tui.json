@@ -1,0 +1,9 @@
+{"cmd": ["copilot", "--experimental", "--plugin-dir", "@PLUGIN@"], "cwd": "@WORK@", "cols": 150, "rows": 50,
+ "steps": [
+  {"wait": "wants elevated permissions", "timeout": 40}, {"sleep": 1}, {"snap": "consent"}, {"key": "enter"},
+  {"wait": "Manual Approval", "timeout": 30}, {"sleep": 3},
+  {"type": "CALL watch_event {\"server\":\"tickets\",\"event\":\"ticket.created\",\"arguments\":{\"priority\":\"high\"},\"note\":\"tell me the ticket title\"}"}, {"sleep": 1}, {"key": "enter"},
+  {"wait": "Run extension tool", "timeout": 30}, {"sleep": 1}, {"snap": "permission"}, {"key": "enter"}, {"sleep": 6}, {"snap": "watching"},
+  {"run": "printf '%s\\n' '{\"eventId\":\"evt_live_1\",\"name\":\"ticket.created\",\"timestamp\":\"2026-11-25T00:00:00Z\",\"data\":{\"id\":\"T-1\",\"title\":\"Checkout is down\",\"priority\":\"high\"}}' >> @UPSTREAM@"},
+  {"wait": "Checkout is down", "timeout": 60}, {"sleep": 3}, {"snap": "woken"},
+  {"key": "ctrl-c"}, {"sleep": 1}, {"key": "ctrl-c"}, {"sleep": 2}]}
