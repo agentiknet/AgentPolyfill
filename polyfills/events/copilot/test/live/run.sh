@@ -15,6 +15,23 @@ tmp=$(mktemp -d "${TMPDIR:-/tmp}/mcp-events-copilot-live.XXXXXX")
 out=${1:-$tmp/out}
 version=${COPILOT_VERSION:-1.0.115}
 port=${FAKE_MODEL_PORT:-18555}
+model=
+
+# On any exit, failures included: stop the stand-in model, keep the screens and the two logs (in
+# the out-dir), and remove the rest of the run's folder, an npm-installed Copilot and its cache
+# among it (about 740 MB). With the out-dir inside that folder, only the out-dir stays.
+cleanup() {
+  if [ -n "$model" ]; then kill "$model" 2>/dev/null || true; wait "$model" 2>/dev/null || true; fi
+  mkdir -p "$out"
+  cp "$tmp/home/.copilot/mcp-events/mcp-events.log" "$out/mcp-events.log" 2>/dev/null || true
+  cp "$tmp/model.log" "$out/model.log" 2>/dev/null || true
+  rm -rf "${tmp:?}/cli" "${tmp:?}/npm" "${tmp:?}/home" "${tmp:?}/work"
+  case "$out" in
+    "$tmp"/*) ;;
+    *) rm -rf "${tmp:?}" ;;
+  esac
+}
+trap cleanup EXIT
 
 export HOME="$tmp/home" XDG_CONFIG_HOME="$tmp/home/.config" XDG_CACHE_HOME="$tmp/home/.cache" \
   XDG_DATA_HOME="$tmp/home/.local/share" XDG_STATE_HOME="$tmp/home/.local/state" \
@@ -36,10 +53,7 @@ node -e 'const [f, fx, up, log] = process.argv.slice(1); require("fs").writeFile
 
 FAKE_MODEL_LOG="$tmp/model.log" PORT=$port node "$here/fake-model.mjs" &
 model=$!
-trap 'kill $model 2>/dev/null || true' EXIT
 
 sed -e "s|@PLUGIN@|$root/plugin|" -e "s|@WORK@|$work|" -e "s|@UPSTREAM@|$tmp/upstream.jsonl|" "$here/events-tui.json" > "$tmp/scenario.json"
 "${PYTHON:-python3}" "$here/pty-run.py" "$root/../claude-code/tools/pty-drive.py" "$tmp/scenario.json" "$out"
-echo "screens: $out"
-echo "the extension's log: $COPILOT_HOME/mcp-events/mcp-events.log"
-echo "what Copilot sent the model: $tmp/model.log"
+echo "screens, the extension's log (mcp-events.log) and what Copilot sent the model (model.log): $out"

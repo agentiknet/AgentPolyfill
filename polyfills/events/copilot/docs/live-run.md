@@ -32,7 +32,10 @@ run used:
   ([`../../claude-code/tools/pty-drive.py`](../../claude-code/tools/pty-drive.py),
   scenario [`test/live/events-tui.json`](../test/live/events-tui.json)).
 
-`sh test/live/run.sh` does all of it again (it needs Python with `pyte`).
+`sh test/live/run.sh [out-dir]` does all of it again (it needs Python with
+`pyte`). When it ends, failed or not, it keeps the screens and the two logs in
+the out-dir and removes the rest of its temporary folder, including the
+npm-installed Copilot (about 740 MB).
 
 ## What happened
 
