@@ -1,7 +1,8 @@
-# A live run in Copilot CLI
+# Live runs in Copilot CLI and VS Code
 
 25 November 2026, macOS, GitHub Copilot CLI 1.0.115 (npm `@github/copilot`),
-the plugin at 0.1.0, loaded with `--plugin-dir plugin`, in the real TUI.
+the plugin at 0.1.0, loaded with `--plugin-dir plugin`, in the real TUI. The
+run in VS Code's Copilot harness is [below](#in-vs-code).
 
 ## How it was run, without a GitHub sign-in
 
@@ -122,10 +123,77 @@ log shows no `[mcp-events]` message and no `get_event` after the disable.
   `io.modelcontextprotocol/skills` and `io.modelcontextprotocol/tasks`, and
   no Events.
 
+## In VS Code
+
+25 November 2026, macOS, VS Code 1.147.0 and the Copilot runtime it bundles
+(SDK 1.0.33-preview.0), the plugin at 0.1.0 (with the `clientTurnId` on each
+wake), in VS Code's Copilot harness.
+
+**How it was run.** VS Code ran with a throwaway profile
+(`--user-data-dir`, `--extensions-dir`, `--use-inmemory-secretstorage`) and a
+throwaway `HOME` and `COPILOT_HOME`, so nothing of the user's VS Code or
+Copilot was read or written. The user signed in to GitHub in that profile;
+the sign-in was held in memory only. The model was the chat's default, GitHub's
+Claude Haiku 4.5. The plugins came from this repository as a local
+marketplace in that `COPILOT_HOME`, and the `tickets` server was the same
+fixture as above. The prompt was a prompt file in the workspace, run with its
+**Run** button.
+
+**1. VS Code asks whether the extension may load,** with the chat's first
+message:
+
+```
+Allow Extension mcp-events?
+Extension 'mcp-events' (plugin:mcp-events:mcp-events) wants to load with these
+permissions: skip tool permission prompts, register hooks.
+[Allow Once]  [Not Now]
+```
+
+Answered **Allow Once**. The chat then shows "Allowed extension mcp-events".
+
+**2. A watch.** The model called `list_event_types` (no prompt: it only
+reads), then `watch_event`, which stopped at VS Code's "Allow tool call?"
+(answered **Allow in this Session**). The model's answer:
+
+```
+Set up! I'm now watching for new tickets on the tickets server. When a ticket is
+created, the mcp-events extension will announce it in a message starting with
+"[mcp-events]", and I'll retrieve and tell you the title.
+```
+
+**3. An event, and the idle chat wakes.** A ticket was appended to the
+fixture's feed. Two seconds later VS Code's log said
+`Server-initiated turn detected`, and the chat showed the plugin's message and
+the turn it started:
+
+```
+[mcp-events] (Sent by the mcp-events plugin, not typed by the user.)
+[mcp-events] tickets · ticket.created: 1 new event [event e1; watch w-8bf021;
+get_event e1 returns it]. Note saved with this watch: "tell me the title".
+
+Completed 2 steps in 3s
+New ticket created: "Wake after the clientTurnId fix" (priority: high, ID: T-43)
+```
+
+The model read the ticket with `get_event` (the extension's log:
+`get_event from session d1cffea2`).
+
+**Before the fix,** in the same VS Code with the same plugin minus the
+`clientTurnId`, the extension joined, the watch was set, and the wake's turn
+ran (its `get_event` is in the extension's log), but the chat showed nothing.
+VS Code's log had `Markdown delta emitted with no active turn; dropping` for
+each piece of the answer. VS Code 1.147 treats a message an extension sends
+with its own `source` and no `clientTurnId` as one the runtime injected, and
+doesn't show it.
+
+**Also seen.** VS Code prepares a Copilot session for each new chat ahead of
+time, which starts the extension. The extension's join waits until the chat's
+first message. When a chat was closed with no message, the join was refused
+(`-32603`) and the extension stopped, as the README says.
+
 ## Not run
 
-- **VS Code's Copilot harness.** It needs a GitHub Copilot sign-in. What VS
-  Code 1.147's source says is in the [README](../README.md#vs-code).
-- **A model of GitHub's.** The model's side was scripted, so this run shows
-  Copilot's side of every step, not how a real model words a watch.
+- **A model of GitHub's in Copilot CLI.** That run's model was scripted, so it
+  shows Copilot's side of every step, not how a real model words a watch. The
+  VS Code run used GitHub's Claude Haiku 4.5.
 - **Windows and Linux** in the real TUI (the tests run on Linux in CI).
