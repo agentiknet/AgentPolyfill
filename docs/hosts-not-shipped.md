@@ -44,10 +44,14 @@ What was missing:
 What we built instead, and why it isn't here: the forms took consent as a
 phrase you type, checked by a `UserPromptSubmit` hook, and handed you a
 `muse mcp add` command to run yourself. That is a substitute for the host's
-question, not the host's question. The record of an approval was a plain file
-in the plugin's data folder, and we never showed that a model in the session
-couldn't write it. Without a question before a search, the ARD form had no
-registry search at all. No run used a real model.
+question, not the host's question. The phrase was checked against the ways a
+model can put text into a session through Muse itself (a scheduled prompt, a
+monitor, a subagent, a message from another session, a goal, a workflow):
+none of them ran the hook. It was never checked against a model that uses its
+shell or file tools: one that writes the approval record, a plain file in the
+plugin's data folder, or runs the hook's script, or runs `muse mcp add`
+itself. Without a question before a search, the ARD form had no registry
+search at all. No run used a real model.
 
 What would change it: MCP elicitation in Muse's client, or an approval that a
 person always answers and that shows the call's arguments; and a documented
