@@ -4,7 +4,9 @@
 //   "CALL <tool> <json>"                one tool call; "CALL a {..} ;; CALL b {..}" calls them in turn
 //   after the last tool result          "RESULT: <the result's first 2000 characters>"
 //   a message with "[mcp-events]"       get_event for the first event id in it (the wake), else "WOKEN: …"
-//   anything else                       "OK"
+//   anything else                       FAKE_DEFAULT_CALLS (the same CALL form) if set, else "OK": a host
+//                                       whose own prompts can't be typed into (VS Code, driven by clicks)
+//                                       gets its tool calls this way
 // Every request is logged to FAKE_MODEL_LOG (what Copilot sent the model: tools, messages).
 import { createServer } from 'node:http';
 import { appendFileSync } from 'node:fs';
@@ -21,13 +23,14 @@ createServer(async (req, res) => {
   const text = (m) => typeof m.content === 'string' ? m.content : Array.isArray(m.content) ? m.content.map((p) => p.text || '').join('') : '';
   let reply = { content: 'OK' };
   const lastUserIdx = msgs.map((m) => m.role).lastIndexOf('user');
-  const calls = lastUserIdx >= 0 ? text(msgs[lastUserIdx]).split(' ;; ').map((c) => /CALL (\S+)(?: (\{.*\}))?/s.exec(c)).filter(Boolean) : [];
+  const userText = (m) => { const t = text(m); return /CALL \S+/.test(t) || /\[mcp-events\]/.test(t) || !process.env.FAKE_DEFAULT_CALLS ? t : process.env.FAKE_DEFAULT_CALLS; };
+  const calls = lastUserIdx >= 0 ? userText(msgs[lastUserIdx]).split(' ;; ').map((c) => /CALL (\S+)(?: (\{.*\}))?/s.exec(c)).filter(Boolean) : [];
   const done = msgs.slice(lastUserIdx + 1).filter((m) => m.role === 'tool').length;
   if (last.role === 'tool' && calls.length > 1 && done < calls.length) { const c = calls[done]; reply = { tool_calls: [{ index: 0, id: 'call_' + (++n), type: 'function', function: { name: c[1], arguments: c[2] || '{}' } }] }; }
   else if (last.role === 'tool') reply = { content: 'RESULT: ' + text(last).slice(0, 2000) };
   else {
     const lastUser = [...msgs].reverse().find((m) => m.role === 'user');
-    const m = /CALL (\S+)(?: (\{.*?\}))?(?: ;; |$)/s.exec(lastUser ? text(lastUser) : '');
+    const m = /CALL (\S+)(?: (\{.*?\}))?(?: ;; |$)/s.exec(lastUser ? userText(lastUser) : '');
     if (m) reply = { tool_calls: [{ index: 0, id: 'call_' + (++n), type: 'function', function: { name: m[1], arguments: m[2] || '{}' } }] };
     else if (lastUser && /\[mcp-events\]/.test(text(lastUser))) {
       const id = /\b(e\d+)\b/.exec(text(lastUser));

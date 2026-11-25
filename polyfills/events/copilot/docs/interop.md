@@ -2,7 +2,7 @@
 
 25 November 2026, macOS, Node 22.23. Each run drives the extension as Copilot
 starts it (a child process with `SESSION_ID`, joining through a stand-in for
-`@microsoft/copilot-sdk/extension` that records each `session.send`), with the
+`@github/copilot-sdk/extension` that records each `session.send`), with the
 server in a throwaway `COPILOT_HOME`'s `mcp-config.json`, as
 `copilot mcp add` writes it. The runner is
 [`test/interop/run.ts`](../test/interop/run.ts). The live run in Copilot itself
