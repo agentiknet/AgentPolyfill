@@ -98,7 +98,8 @@ hosts": the client side of the extension runs in the Worker, not in the host.
   computer wasn't verified.
 
 What would change it: a plugin runtime in Grok Bot that can use the Bot's own
-MCP connections and ask you, or the extensions in Grok Bot itself.
+MCP connections and ask you, and a way for a plugin to add a connector. Or
+the extensions in Grok Bot itself.
 
 ## Grok Build
 
