@@ -5,7 +5,7 @@ the plugin at 0.1.0, loaded with `--plugin-dir plugin`, in the real TUI, with a
 scripted stand-in model (below): it called the tools the script named, so these
 runs show Copilot's side of each step, not a model's choices. The watch step
 was run again on the merged branch, after the plugin started asking about each
-watch itself ([step 2](#2-a-watch-through-copilots-tool-prompt-then-the-plugins-question)).
+watch itself (step 2 below).
 The run in VS Code's Copilot harness, with a real model, is [below](#in-vs-code).
 
 ## How it was run, without a GitHub sign-in

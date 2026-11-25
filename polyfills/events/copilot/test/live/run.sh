@@ -32,6 +32,9 @@ cleanup() {
   esac
 }
 trap cleanup EXIT
+# dash, /bin/sh on Linux, doesn't run the EXIT trap when a signal ends the script: exit on them, so it does.
+trap 'exit 130' INT
+trap 'exit 143' TERM
 
 export HOME="$tmp/home" XDG_CONFIG_HOME="$tmp/home/.config" XDG_CACHE_HOME="$tmp/home/.cache" \
   XDG_DATA_HOME="$tmp/home/.local/share" XDG_STATE_HOME="$tmp/home/.local/state" \
