@@ -8,8 +8,10 @@ what would change the answer.
 
 Each entry describes the host as we found it, in the version named, in
 November 2026. Hosts change quickly, so check the host's own documentation
-before relying on any of this. None of the code described here is published
-in this repository.
+before relying on any of this. None of the code described here is on the
+main branch. The Muse Code and resource-links work is in unmerged branches of
+this repository, the removed Claude Code Skills form is in its history, and
+the rest was never published.
 
 The bar is the [polyfill contract](polyfill-contract.md), plus two rules we
 hold every form to:
