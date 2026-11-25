@@ -1,7 +1,8 @@
 #!/bin/sh
 # A live run of mcp-events in the real Copilot CLI TUI, on this machine, with no GitHub sign-in:
 # an isolated HOME (nothing of yours is read or written), the scripted fake model, the fixture
-# events server, and a pseudo-terminal that types, answers Copilot's two prompts, emits an event
+# events server, and a pseudo-terminal that types, answers Copilot's two prompts and the plugin's
+# question about the watch, emits an event
 # while the session is idle, and saves screen snapshots. See docs/live-run.md.
 #
 #   sh test/live/run.sh [out-dir]

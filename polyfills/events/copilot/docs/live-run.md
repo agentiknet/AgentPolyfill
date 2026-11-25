@@ -1,8 +1,12 @@
 # Live runs in Copilot CLI and VS Code
 
 25 November 2026, macOS, GitHub Copilot CLI 1.0.115 (npm `@github/copilot`),
-the plugin at 0.1.0, loaded with `--plugin-dir plugin`, in the real TUI. The
-run in VS Code's Copilot harness is [below](#in-vs-code).
+the plugin at 0.1.0, loaded with `--plugin-dir plugin`, in the real TUI, with a
+scripted stand-in model (below): it called the tools the script named, so these
+runs show Copilot's side of each step, not a model's choices. The watch step
+was run again on the merged branch, after the plugin started asking about each
+watch itself ([step 2](#2-a-watch-through-copilots-tool-prompt-then-the-plugins-question)).
+The run in VS Code's Copilot harness, with a real model, is [below](#in-vs-code).
 
 ## How it was run, without a GitHub sign-in
 
@@ -22,8 +26,9 @@ run used:
   loader, its `session.send`.
 - **The fixture events server** of the Claude Code form, as a local server in
   `mcp-config.json`.
-- **A pseudo-terminal** that types, answers Copilot's two prompts, appends an
-  event to the fixture's feed while the session is idle, and saves the screen
+- **A pseudo-terminal** that types, answers Copilot's two prompts and the
+  plugin's question about the watch, appends an event to the fixture's feed
+  while the session is idle, and saves the screen
   ([`../../claude-code/tools/pty-drive.py`](../../claude-code/tools/pty-drive.py),
   scenario [`test/live/events-tui.json`](../test/live/events-tui.json)).
 
@@ -42,8 +47,8 @@ Denying will prevent this extension from loading.
   3. No (Esc)
 ```
 
-**2. A watch, through Copilot's tool prompt.** The model's `watch_event` call
-stops at Copilot's own question:
+**2. A watch, through Copilot's tool prompt, then the plugin's question.** The
+model's `watch_event` call stops at Copilot's own question:
 
 ```
 ❯ CALL watch_event {"server":"tickets","event":"ticket.created","arguments":{"priority":"high"},"note":"tell me the ticket title"}
@@ -56,7 +61,24 @@ Run extension tool "watch_event"
   4. No, and tell Copilot why... (Esc to stop)
 ```
 
-Answered **Yes**:
+Answered **Yes**. Then the plugin asks its own question, in a Copilot dialog
+(the run on the merged branch):
+
+```
+Copilot needs information.
+mcp-events: start a watch? Copilot wants to watch "ticket.created" on the MCP server "tickets" with the filters {"priority":"high"}. When it fires:
+"tell me the ticket title". Its events will start turns in this session by themselves, while you are away too (at most once every 60 s per watch, 30
+times an hour). You can stop it at any time by asking Copilot to stop the watch.
+selection:
+❯ Don't watch it
+  Watch it
+  Other (type your answer)
+↑/↓ select · enter accept · ctrl+d decline · esc cancel
+```
+
+**Don't watch it** is selected first. Copilot adds "Other (type your answer)"
+to every choice dialog; anything but **Watch it** starts no watch. Answered
+**Watch it**:
 
 ```
 ● watch_event … Watching tickets / ticket.created {"priority":"high"} as w-2f633d, by push, from now on. …
@@ -129,11 +151,16 @@ log shows no `[mcp-events]` message and no `get_event` after the disable.
 (SDK 1.0.33-preview.0), the plugin at 0.1.0 (with the `clientTurnId` on each
 wake), in VS Code's Copilot harness.
 
-**How it was run.** VS Code ran with a throwaway profile
-(`--user-data-dir`, `--extensions-dir`, `--use-inmemory-secretstorage`) and a
-throwaway `HOME` and `COPILOT_HOME`, so nothing of the user's VS Code or
-Copilot was read or written. The user signed in to GitHub in that profile;
-the sign-in was held in memory only. The model was the chat's default, GitHub's
+**How it was run.** VS Code ran with a throwaway profile made for this run,
+not the user's own: its own `--user-data-dir` and `--extensions-dir` in a
+temporary folder, `--use-inmemory-secretstorage`, and a throwaway `HOME` and
+`COPILOT_HOME`. Nothing of the user's VS Code or Copilot was read or written.
+**Who signed in:** the user (the repository's owner) signed in themselves,
+through VS Code's own GitHub sign-in in that profile, with their own GitHub
+account; its Copilot plan wasn't recorded. The agent driving the run didn't
+sign in, and read no sign-in or credential file. The sign-in was held in
+memory only. After the runs, that VS Code was quit, which ended the sign-in,
+and the profile, its home and its extensions folder were deleted. The model was the chat's default, GitHub's
 Claude Haiku 4.5. The plugins came from this repository as a local
 marketplace in that `COPILOT_HOME`, and the `tickets` server was the same
 fixture as above. The prompt was a prompt file in the workspace, run with its
@@ -193,6 +220,11 @@ first message. When a chat was closed with no message, the join was refused
 
 ## Not run
 
+- **The plugin's watch question in VS Code.** The VS Code run came before the
+  plugin asked about each watch itself, so its watch went through VS Code's
+  tool prompt only. VS Code's harness shows an extension's dialog during a
+  turn (from its source), and it showed the Server Cards plugin's MCP form,
+  but this question wasn't seen there.
 - **A model of GitHub's in Copilot CLI.** That run's model was scripted, so it
   shows Copilot's side of every step, not how a real model words a watch. The
   VS Code run used GitHub's Claude Haiku 4.5.
