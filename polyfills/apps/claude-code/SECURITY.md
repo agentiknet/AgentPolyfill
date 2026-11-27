@@ -95,6 +95,15 @@ server's headers never reach another host that way.
 The plugin never reads Claude Code's stored credentials (the keychain, OAuth
 tokens). It reads the same MCP configuration files Claude Code reads.
 
+For a server behind OAuth, the person signs in to the helper itself
+(`signin <server>`): authorization code with PKCE, to a loopback address of
+the helper's own, for a server it may already use and only over `https` or an
+address on the person's machine or network. The tokens, and the client the
+server registered, are kept in a file only the person can read, in the
+plugin's data folder, one file for each server and address, so a token is
+sent only to the address it was issued for. Its connection follows no
+redirect. Deleting the file signs out.
+
 ## What an app may do, and when you're asked
 
 Each view runs in a sandboxed iframe in a dedicated headless Chrome, under the

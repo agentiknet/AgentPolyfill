@@ -641,7 +641,9 @@ newer Stable at most once a day and fetches it for the next launch.
   server's tools and reads its UI over a connection of its own, using the
   config from the `claude` command line (`--mcp-config`), `.mcp.json` or
   `~/.claude.json`, for a server Claude Code itself uses (see Which MCP
-  servers the helper uses). That connection can't do OAuth, and claude.ai
+  servers the helper uses). That connection has no Claude Code sign-in: for a server behind OAuth the
+  person signs in once to the helper (`signin <server>`, which keeps its own
+  tokens). Claude.ai
   connectors and plugins' servers, which no config file defines, get no
   app. Asks: `_meta` (and
   `outputSchema`) on `$.tool.list()`, and `$.mcp.readResource()` with `_meta`.

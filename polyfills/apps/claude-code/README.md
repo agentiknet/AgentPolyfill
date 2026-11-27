@@ -164,10 +164,17 @@ Or remove it with `claude plugin uninstall mcp-apps-cli@agent-polyfill`.
 
 ## Limits
 
-- **Servers that need sign-in (OAuth) don't show apps yet.** Claude Code
-  doesn't give plugins the UI metadata of a tool or of a resource. So the
-  helper opens its own connection to each server, from your MCP config, and
-  that connection can't sign in.
+- **Servers that need sign-in (OAuth) need a sign-in of their own.** Claude
+  Code doesn't give plugins the UI metadata of a tool or of a resource, so the
+  helper opens its own connection to each server, and that connection doesn't
+  have Claude Code's sign-in (the helper never reads Claude Code's stored
+  credentials). Sign in once, from a terminal:
+  `mcp-apps-cli-helper signin <server>` (the helper binary the plugin carries)
+  opens your browser at the server's sign-in page and keeps the
+  tokens in a file only you can read, in the plugin's data folder. The helper
+  refreshes them. Deleting the file signs out. Only `streamable-http`
+  servers (not the older `sse` ones), and only `https` addresses or ones on
+  your own network.
 - **Some servers get no apps.** The helper can't find or judge these the way
   Claude Code does, so it leaves them alone:
   - claude.ai connectors and plugins' servers;

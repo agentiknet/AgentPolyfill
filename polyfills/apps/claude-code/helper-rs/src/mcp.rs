@@ -15,7 +15,7 @@ use std::path::PathBuf;
 use std::pin::Pin;
 use std::sync::Arc;
 
-use anyhow::{Context, Result, anyhow, bail};
+use anyhow::{Result, anyhow, bail};
 use rmcp::ServiceExt;
 use rmcp::model::{ClientCapabilities, ClientConfig, Implementation};
 use rmcp::service::{RoleClient, RunningService};
@@ -183,7 +183,7 @@ impl Clients {
             if self.revocation(server) > epoch {
                 bail!("Claude Code stopped using MCP server \"{server}\"");
             }
-            let client = Arc::new(connect(&entry.config, &self.cwd).await.with_context(|| format!("connecting to {server}"))?);
+            let client = Arc::new(connect(&entry.config, &self.cwd, server).await.map_err(|e| needs_sign_in(server, e))?);
             open.insert(server.to_string(), (client.clone(), entry.scope));
             Ok((client, entry.scope))
         })
@@ -330,7 +330,17 @@ fn client_info() -> ClientConfig {
     ClientConfig::new(capabilities, Implementation::new("mcp-apps-cli", "0.1.4"))
 }
 
-async fn connect(config: &Value, cwd: &PathBuf) -> Result<RunningService<RoleClient, ClientConfig>> {
+/// An error of connecting to `server`, with what to do when it wants sign-in.
+fn needs_sign_in(server: &str, error: anyhow::Error) -> anyhow::Error {
+    let said = format!("{error:#}");
+    if said.contains("Auth required") || said.contains("401") {
+        anyhow!("connecting to {server}: {said} (this server needs sign-in: run `mcp-apps-cli-helper signin {server}` once)")
+    } else {
+        error.context(format!("connecting to {server}"))
+    }
+}
+
+async fn connect(config: &Value, cwd: &PathBuf, name: &str) -> Result<RunningService<RoleClient, ClientConfig>> {
     let url = config.get("url").and_then(Value::as_str);
     match config::kind(config) {
         "http" => {
@@ -341,6 +351,13 @@ async fn connect(config: &Value, cwd: &PathBuf) -> Result<RunningService<RoleCli
             // origin, and only a 307 or 308: one to another host would carry
             // the server's headers there, outside the browser's protections
             // (security review, A3).
+            // Signed in with `signin` (oauth.rs): the connection carries that
+            // token, refreshed as it ends; a header of the person's own wins.
+            if !headers(config).contains_key(http::header::AUTHORIZATION) {
+                if let Some(auth) = crate::oauth::client(name, url).await? {
+                    return Ok(client_info().serve(StreamableHttpClientTransport::with_client(auth, transport_config)).await?);
+                }
+            }
             let transport = StreamableHttpClientTransport::from_config(transport_config);
             Ok(client_info().serve(transport).await?)
         }
@@ -445,14 +462,14 @@ mod tests {
             let target = format!("{other}/mcp");
             let (origin, _) = serve(move |_| redirect(status, &target));
             let config = json!({"type": "http", "url": format!("{origin}/mcp"), "headers": {"x-api-key": KEY}});
-            let connected = tokio::time::timeout(Duration::from_secs(20), connect(&config, &cwd)).await;
+            let connected = tokio::time::timeout(Duration::from_secs(20), connect(&config, &cwd, "docs")).await;
             assert!(!matches!(connected, Ok(Ok(_))), "{status}: connected through a redirect");
             assert!(sent(&elsewhere).is_empty(), "{status}: the other origin was sent {:?}", sent(&elsewhere));
         }
         // Within the server's own origin a 307 is followed, its headers with it.
         let (origin, heads) = serve(|line| if line.contains("/mcp2") { FAIL.to_string() } else { redirect(307, "/mcp2") });
         let config = json!({"type": "http", "url": format!("{origin}/mcp"), "headers": {"x-api-key": KEY}});
-        let _ = tokio::time::timeout(Duration::from_secs(20), connect(&config, &cwd)).await;
+        let _ = tokio::time::timeout(Duration::from_secs(20), connect(&config, &cwd, "docs")).await;
         assert!(
             sent(&heads).iter().any(|h| h.starts_with("POST /mcp2") && h.to_ascii_lowercase().contains(&format!("x-api-key: {KEY}"))),
             "the same-origin redirect wasn't followed: {:?}",
@@ -495,5 +512,107 @@ mod tests {
         assert!(sent(&heads).iter().any(|h| h.starts_with("POST /messages")), "the message was never posted: {:?}", sent(&heads));
         tokio::time::sleep(Duration::from_millis(500)).await;
         assert!(sent(&elsewhere).is_empty(), "the other origin was sent {:?}", sent(&elsewhere));
+    }
+
+    /// The stand-in server that needs sign-in (tests/oauth-server.mjs):
+    /// its child, its url and its request log.
+    struct OAuthServer {
+        child: std::process::Child,
+        url: String,
+        log: PathBuf,
+    }
+
+    impl OAuthServer {
+        fn start(dir: &std::path::Path, lasts: u64) -> Self {
+            use std::io::BufRead;
+            let log = dir.join("requests.log");
+            let mut child = std::process::Command::new("node")
+                .arg(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests").join("oauth-server.mjs"))
+                .args([log.to_str().unwrap(), &lasts.to_string()])
+                .stdout(std::process::Stdio::piped())
+                .spawn()
+                .expect("node starts the stand-in server");
+            let mut line = String::new();
+            std::io::BufReader::new(child.stdout.take().unwrap()).read_line(&mut line).unwrap();
+            let port = line.trim().strip_prefix("listening ").expect("the stand-in server names its port");
+            OAuthServer { child, url: format!("http://127.0.0.1:{port}/mcp"), log }
+        }
+        fn requests(&self) -> Vec<String> {
+            std::fs::read_to_string(&self.log).unwrap_or_default().lines().map(str::to_string).collect()
+        }
+        fn count(&self, line: &str) -> usize {
+            self.requests().iter().filter(|r| r.as_str() == line).count()
+        }
+        fn clients(&self) -> Clients {
+            let config = json!({"mcpServers": {"docs": {"type": "http", "url": self.url}}}).to_string();
+            let args = Args { mcp_config: vec![config], ..Args::default() };
+            Clients::with_asker(args, std::env::temp_dir(), Arc::new(|_| Box::pin(async { Some(1) })))
+        }
+        /// The person signing in: the address `signin` shows is opened as a browser would.
+        async fn sign_in(&self) -> anyhow::Result<()> {
+            crate::oauth::signin("docs", &self.url, |address| {
+                let address = address.to_string();
+                tokio::spawn(async move {
+                    let _ = reqwest::get(address).await;
+                });
+            })
+            .await
+        }
+    }
+
+    impl Drop for OAuthServer {
+        fn drop(&mut self) {
+            let _ = self.child.kill();
+            let _ = self.child.wait();
+        }
+    }
+
+    // A server that needs sign-in (OAuth): the helper's own connection is
+    // refused (401) until the person signs in with `signin`; after it, the
+    // tools (with their UI) and the `ui://` resource are read with the token
+    // the helper holds, and when the token ends it is refreshed. One test:
+    // it sets the tokens' folder for the process.
+    #[tokio::test]
+    async fn a_server_that_needs_sign_in_is_read_after_signin_and_refreshed() {
+        let dir = std::env::temp_dir().join(format!("mcp-apps-oauth-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        // SAFETY: the only test that sets it, and nothing else here reads it concurrently.
+        unsafe { std::env::set_var("MCP_APPS_CLI_OAUTH_DIR", dir.join("tokens")) };
+        let view = json!({"uri": "ui://demo/view.html"});
+        // A token lasts 2 s, so a refresh is seen.
+        let server = OAuthServer::start(&dir, 2);
+
+        // Not signed in: the server's 401, said with what to do.
+        let refused = server.clients().discover("docs", false).await.expect_err("an unauthenticated connection was accepted");
+        assert!(format!("{refused:#}").contains("signin docs"), "{refused:#}");
+        assert!(server.requests().iter().any(|r| r.starts_with("401 POST /mcp no")), "{:?}", server.requests());
+        assert!(!server.requests().iter().any(|r| r.contains("tools/list")));
+
+        // Signed in: the tools and the resource are read.
+        server.sign_in().await.expect("signin");
+        assert_eq!((server.count("201 POST /register no register"), server.count("200 POST /token no authorization_code")), (1, 1), "{:?}", server.requests());
+        let clients = server.clients();
+        let found = clients.discover("docs", false).await.expect("discover after sign-in");
+        assert_eq!(found["tools"]["show"]["resourceUri"], "ui://demo/view.html", "{found}");
+        let read = clients.read_resource("docs", view.clone(), None).await.expect("resources/read after sign-in");
+        assert!(read["contents"][0]["text"].as_str().unwrap().contains("signed-in view"), "{read}");
+        assert!(server.requests().iter().any(|r| r == "200 POST /mcp yes tools/list"), "{:?}", server.requests());
+
+        // The token ends: the next request refreshes it and goes on.
+        tokio::time::sleep(Duration::from_millis(2500)).await;
+        clients.read_resource("docs", view.clone(), None).await.expect("resources/read after the token ended");
+        assert!(server.count("200 POST /token no refresh_token") >= 1, "{:?}", server.requests());
+
+        // The tokens are in one file only this user can read, and a new
+        // helper uses it too.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let files: Vec<_> = std::fs::read_dir(dir.join("tokens")).unwrap().flatten().collect();
+            assert_eq!(files.len(), 1);
+            assert_eq!(files[0].metadata().unwrap().permissions().mode() & 0o777, 0o600);
+        }
+        server.clients().read_resource("docs", view, None).await.expect("a new helper uses the kept sign-in");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

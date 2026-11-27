@@ -206,7 +206,9 @@ impl Helper {
             .env("TMPDIR", world.root.join("tmp"))
             .env("TMP", world.root.join("tmp"))
             .env("TEMP", world.root.join("tmp"))
-            .env("MCP_APPS_CLI_STORAGE_DIR", "off");
+            .env("MCP_APPS_CLI_STORAGE_DIR", "off")
+            // The sign-ins kept (oauth.rs): this world's.
+            .env("MCP_APPS_CLI_OAUTH_DIR", world.root.join("oauth"));
         // What Windows itself needs to start programs and open sockets (node
         // among them), and the transport a run asks for.
         for name in ["SystemRoot", "SYSTEMROOT", "windir", "PATHEXT", "ComSpec", "MCP_APPS_CLI_TRANSPORT"] {
@@ -490,4 +492,69 @@ fn a_revoke_cancels_a_request_in_flight() {
     assert!(answer["error"].as_str().unwrap_or_default().contains("stopped using"), "{answer}");
     eventually("the helper never said it stopped waiting", || helper.said("busy").last().is_some_and(|m| m["busy"] == false));
     eventually("the server is still running after the revoke", || !alive(pid));
+}
+
+/// The stand-in server that needs sign-in (tests/oauth-server.mjs).
+struct OAuthServer {
+    child: Child,
+    url: String,
+}
+
+fn oauth_script() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("tests").join("oauth-server.mjs")
+}
+
+impl OAuthServer {
+    fn start(w: &World) -> Self {
+        let mut child = Command::new("node").arg(oauth_script()).arg(w.marker("oauth-requests")).stdout(Stdio::piped()).spawn().unwrap();
+        let mut line = String::new();
+        BufReader::new(child.stdout.take().unwrap()).read_line(&mut line).unwrap();
+        let port = line.trim().strip_prefix("listening ").expect("the stand-in server names its port").to_string();
+        OAuthServer { child, url: format!("http://127.0.0.1:{port}/mcp") }
+    }
+}
+
+impl Drop for OAuthServer {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+// A server that needs sign-in (OAuth), whole, with the real binary: refused
+// with what to do; `signin <server>` (the person's browser played by node)
+// keeps the sign-in; then its tool with a UI is discovered.
+#[test]
+fn a_server_that_needs_sign_in_is_discovered_after_signin() {
+    let w = World::new("oauth");
+    let server = OAuthServer::start(&w);
+    w.claude_json(json!({"docs": {"type": "http", "url": server.url}}), json!({}));
+
+    let answers = w.discover(&["docs"]);
+    let why = refused(&answers, "docs");
+    assert!(why.contains("Auth required") && why.contains("signin docs"), "{why}");
+
+    let mut signin = Command::new(env!("CARGO_BIN_EXE_mcp-apps-cli-helper"))
+        .args(["signin", "docs", "--cwd", w.project.to_str().unwrap()])
+        .current_dir(&w.project)
+        .env_clear()
+        .env("PATH", std::env::var("PATH").unwrap_or_default())
+        .env("HOME", w.root.join("home"))
+        .env("USERPROFILE", w.root.join("home"))
+        .env("MCP_APPS_CLI_OAUTH_DIR", w.root.join("oauth"))
+        .env("MCP_APPS_CLI_NO_BROWSER", "1")
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut lines = BufReader::new(signin.stdout.take().unwrap()).lines();
+    let address = lines.nth(1).expect("signin shows an address").unwrap();
+    assert!(address.starts_with(&server.url.replace("/mcp", "/authorize?")), "{address}");
+    let browsed = Command::new("node").arg(oauth_script()).args(["browse", &address]).output().unwrap();
+    assert!(browsed.status.success(), "{}", String::from_utf8_lossy(&browsed.stdout));
+    assert!(signin.wait().unwrap().success(), "signin failed");
+
+    let answers = w.discover(&["docs"]);
+    let (_, docs) = answers.iter().find(|(n, _)| n == "docs").unwrap();
+    assert_eq!(docs["ok"], true, "{docs}");
+    assert_eq!(docs["tools"]["show"]["resourceUri"], "ui://demo/view.html", "{docs}");
 }

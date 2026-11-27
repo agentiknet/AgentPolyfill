@@ -121,7 +121,7 @@ R12 is the one MUST that is neither met nor a limit of the host; see the row.
 | CSP from `_meta.ui.csp`, `prefersBorder`, `domain` | yes (see R11-R14, R26, R72-R75) |
 | `permissions` | `clipboardWrite` yes; camera, microphone, geolocation not granted (no devices in headless Chrome, no indicator) |
 | Display modes `inline`, `fullscreen`, `pip` | yes, as a terminal allows: fullscreen fills the terminal, pip is a pane |
-| Sign-in (OAuth) for servers that need it | no: the helper's own connection can't use Claude Code's sign-in. Host change: `$.mcp.request` over Claude Code's connection ([host-changes](../../../../docs/host-changes.md), change 1) |
+| Sign-in (OAuth) for servers that need it | yes, by the helper's own sign-in (`signin <server>`, authorization code with PKCE, dynamic client registration, refresh), not Claude Code's, which the helper never reads. Host change that would remove the second sign-in: `$.mcp.request` over Claude Code's connection ([host-changes](../../../../docs/host-changes.md), change 1) |
 | `_meta` and `structuredContent` of Claude Code's own results | restored for tools with an `outputSchema`; host change 4 would give them whole |
 | `tools/list_changed`, resource updates | no: Claude Code delivers no server notifications to plugins (host change 3) |
 
