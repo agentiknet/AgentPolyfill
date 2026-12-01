@@ -105,7 +105,18 @@ organisation's MCP sign-in settings don't see. Before anything is kept, the
 person answers a consent page the helper serves on a loopback address of its
 own (a random port, a token against forged requests, a check of the `Host` and
 `Origin` headers, closed after the answer or after five minutes), or, with
-`--no-browser`, the same summary and a `y/N/?` question in the terminal. The tokens, and the client
+`--no-browser`, the same summary and a `y/N/?` question in the terminal (and
+no browser is opened for the server's page either: its address is printed).
+That loopback server reads small requests only (a declared length over 64 KB
+ends the request), and takes the return from the server's sign-in page only
+with the `state` this sign-in sent: any other request is refused and changes
+nothing, and the tab is told it worked only after the code was exchanged and
+the tokens kept. `signin` refuses, before it asks or sends anything, a server
+its connection would not use the sign-in for (not streamable HTTP, an
+`Authorization` header of the person's own, a plain `http` address elsewhere).
+What the server publishes about itself is fetched, before consent, from its
+own origin only (the authorization server's metadata alone may be elsewhere:
+`https`, public addresses only), following no redirect. The tokens, and the client
 the server registered, are kept where the person set (one global setting, `MCP_APPS_CLI_TOKEN_STORE`): the macOS Keychain
 (called directly through Security.framework; the default), or a file encrypted
 with a passphrase (AES-256-GCM, key from PBKDF2-HMAC-SHA256 with 600,000

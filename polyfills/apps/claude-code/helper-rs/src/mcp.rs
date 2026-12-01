@@ -473,8 +473,13 @@ fn startup_error(error: ClientInitializeError) -> anyhow::Error {
 /// `Authorization` header of the person's own (that one is sent instead).
 fn can_sign_in(config: &Value) -> bool {
     config::kind(config) == "http"
-        && !headers(config).contains_key(http::header::AUTHORIZATION)
+        && !has_own_authorization(config)
         && config.get("url").and_then(Value::as_str).is_some_and(crate::oauth::allowed)
+}
+
+/// Whether the server's configuration sets an `Authorization` header of the person's own.
+pub fn has_own_authorization(config: &Value) -> bool {
+    headers(config).contains_key(http::header::AUTHORIZATION)
 }
 
 /// What to say about a server that wants sign-in, after its error: for one

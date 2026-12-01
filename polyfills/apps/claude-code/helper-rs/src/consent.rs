@@ -194,6 +194,11 @@ pub fn refused_page(_name: &str) -> String {
     shell("Cancelled", "<h1>Cancelled</h1><p>Nothing was connected. You can close this tab.</p>")
 }
 
+/// The page that ends a sign-in that didn't go through: why, in the server's or the helper's words.
+pub fn failed_page(why: &str) -> String {
+    shell("Sign-in didn’t finish", &format!("<h1>Sign-in didn’t finish</h1><p>{}</p><p>Nothing was kept. You can close this tab; the terminal says the same.</p>", escape(why)))
+}
+
 pub fn done_page() -> String {
     shell("You’re connected", "<h1>You’re connected</h1><p>You can close this tab and go back to where you started.</p>")
 }

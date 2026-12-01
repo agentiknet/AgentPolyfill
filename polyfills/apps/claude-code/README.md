@@ -213,7 +213,7 @@ Or remove it with `claude plugin uninstall mcp-apps-cli@agent-polyfill`.
   description and permissions, from the MCP `serverInfo` and the OAuth
   protected resource metadata, RFC 9728, with links to its policy and terms
   when it gives them; what it does not publish is left out, and the icon is
-  downloaded by the helper, never loaded by the page). It shows what the add-on will be able to do
+  downloaded by the helper, from the server's own address only, never loaded by the page). It shows what the add-on will be able to do
   in everyday words (with the server's own permission names in small print),
   where the login is saved (a closed lock by the buttons for the
   Keychain or a passphrase-locked file, an open amber one for a plain file; hover
@@ -250,7 +250,8 @@ Or remove it with `claude plugin uninstall mcp-apps-cli@agent-polyfill`.
   2025 revisions, only for `streamable-http` servers (not the older `sse`
   ones), only servers that register clients themselves (dynamic client
   registration), and not a server whose config already sets an
-  `Authorization` header. The helper still uses a server only while Claude
+  `Authorization` header (`signin` refuses those before it asks or sends
+  anything). The helper still uses a server only while Claude
   Code itself is connected to it in the session, and never reads Claude
   Code's stored credentials. Claude Code's sign-in is the recommended way;
   [host change 1](../../../docs/host-changes.md) would make this unnecessary,

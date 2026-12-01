@@ -1043,6 +1043,87 @@ fn terminal_signin(w: &World) -> String {
     rest.join("\n")
 }
 
+/// A GET to the sign-in's own loopback server, as any program on this machine can make: the status and the page.
+fn local_get(port: u16, target: &str) -> (String, String) {
+    use std::io::{Read, Write};
+    let mut stream = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+    write!(stream, "GET {target} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n").unwrap();
+    let mut answer = String::new();
+    let _ = stream.read_to_string(&mut answer);
+    let status = answer.lines().next().unwrap_or_default().split_whitespace().nth(1).unwrap_or_default().to_string();
+    (status, answer)
+}
+
+/// `signin docs --yes` up to the address it shows: its process, the port of its own server, and the `state` it sent.
+fn signin_waiting(w: &World) -> (Child, u16, String) {
+    let mut signin = terminal(w, &["signin", "docs", "--yes"]).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
+    let mut lines = BufReader::new(signin.stdout.take().unwrap()).lines();
+    let address = loop {
+        if lines.next().expect("signin shows an address").unwrap().starts_with("Open this address") {
+            break lines.next().unwrap().unwrap();
+        }
+    };
+    let param = |name: &str| address.split(['?', '&']).find_map(|pair| pair.strip_prefix(&format!("{name}="))).unwrap_or_default().to_string();
+    let port = param("redirect_uri").replace("%3A", ":").replace("%2F", "/").split(':').nth(2).and_then(|rest| rest.split('/').next().map(str::to_string)).and_then(|p| p.parse().ok()).expect(&address);
+    (signin, port, param("state"))
+}
+
+// The return from the server's sign-in page is heard only with this sign-in's
+// `state`: a request without it (from anything on this machine) is refused,
+// ends nothing and is not told "connected"; the tab is told how it went only
+// once that is known, a refusal by the server included; and nothing is kept.
+#[test]
+fn the_return_of_a_sign_in_is_heard_only_with_its_state_and_a_refusal_is_said() {
+    let w = World::new("callback");
+    let server = OAuthServer::start(&w, "modern");
+    w.claude_json(json!({"docs": {"type": "http", "url": server.url}}), json!({}));
+    let (mut signin, port, state) = signin_waiting(&w);
+    for forged in ["/callback", "/callback?code=stolen&state=not-it", "/callback?error=access_denied", "/callback?code=stolen"] {
+        let (status, page) = local_get(port, forged);
+        assert!(status == "400" && !page.contains("connected"), "{forged}: {page}");
+    }
+    assert!(signin.try_wait().unwrap().is_none(), "a forged return ended the sign-in");
+    // The server's own refusal, with the state: said in the tab and in the terminal.
+    let (status, page) = local_get(port, &format!("/callback?error=access_denied&error_description=No%20thanks&state={state}"));
+    assert!(status == "200" && page.contains("Sign-in didn’t finish") && page.contains("access_denied (No thanks)") && !page.contains("You’re connected"), "{page}");
+    let out = signin.wait_with_output().unwrap();
+    assert!(!out.status.success() && String::from_utf8_lossy(&out.stderr).contains("the server refused the sign-in: access_denied (No thanks)"), "{}", String::from_utf8_lossy(&out.stderr));
+    assert!(logins(&w).is_empty());
+
+    // A code the server never gave, with the state: the exchange fails, and the tab is not told it worked.
+    let (signin, port, state) = signin_waiting(&w);
+    let (_, page) = local_get(port, &format!("/callback?code=never-issued&state={state}"));
+    assert!(page.contains("Sign-in didn’t finish") && !page.contains("You’re connected"), "{page}");
+    assert!(!signin.wait_with_output().unwrap().status.success());
+    assert!(logins(&w).is_empty());
+}
+
+// `signin` refuses, before it asks or sends anything, a server whose sign-in
+// the helper's connection would never use: the older sse transport, one with
+// an Authorization header of the person's own, one at a plain http address
+// that is not this machine. `signout` still works for all of them.
+#[test]
+fn signin_refuses_a_server_whose_sign_in_would_never_be_used_before_contacting_it() {
+    let w = World::new("signin-entry");
+    let server = OAuthServer::start_with(&w, "modern", true);
+    let requests = || std::fs::read_to_string(w.marker("oauth-requests")).unwrap_or_default();
+    for (config, why) in [
+        (json!({"type": "sse", "url": server.url}), "not a streamable HTTP server"),
+        (json!({"type": "http", "url": server.url, "headers": {"Authorization": "Bearer mine"}}), "has an Authorization header"),
+        (json!({"type": "http", "url": "http://192.0.2.7/mcp"}), "only to an https address, or one on this machine"),
+    ] {
+        w.claude_json(json!({"docs": config}), json!({}));
+        for args in [&["signin", "docs", "--yes"][..], &["signin", "docs", "--no-browser"][..], &["signin", "docs"][..]] {
+            let out = terminal(&w, args).output().unwrap();
+            let said = String::from_utf8_lossy(&out.stderr).to_string();
+            assert!(!out.status.success() && said.contains(why), "{args:?}: {said}");
+        }
+        let out = terminal(&w, &["signout", "docs"]).output().unwrap();
+        assert!(out.status.success() && String::from_utf8_lossy(&out.stdout).contains("nothing to delete"), "{}", String::from_utf8_lossy(&out.stderr));
+    }
+    assert_eq!(requests(), "", "the server was contacted");
+}
+
 // Signing in again where a login is already kept revokes the one it replaces
 // (it would otherwise stay alive at the server with nothing left to end it
 // with). `signout --local` deletes without asking the server. And a login

@@ -177,10 +177,51 @@ pub async fn signin(name: &str, url: &str, place: Place, show: impl FnOnce(&str)
     callback(&mut requests, port, session).await
 }
 
-/// The browser's return from the server's sign-in page.
+/// The `state` this sign-in sent the person to the server with: its return carries it back.
+fn sent_state(auth_url: &str) -> Option<String> {
+    url::Url::parse(auth_url).ok()?.query_pairs().find(|(key, _)| key == "state").map(|(_, value)| value.into_owned())
+}
+
+/// A server's word, safe to show: no control characters, not long.
+fn shown(text: &str) -> String {
+    text.chars().filter(|c| !c.is_control()).take(200).collect()
+}
+
+/// The browser's return from the server's sign-in page (`/callback?code=…&state=…`).
+/// Only a return that carries this sign-in's `state` is one: any other request
+/// to the address is refused and the wait goes on, so nothing else on this
+/// machine can end the sign-in or stand in for the server's answer. The tab is
+/// told how it went once that is known: after the code was exchanged and the
+/// tokens kept, or with what went wrong.
 async fn callback(requests: &mut Requests, port: u16, session: AuthorizationSession) -> Result<()> {
-    let target = tokio::time::timeout(WAIT, wait_for_callback(requests)).await.map_err(|_| anyhow!("nobody answered in the browser"))??;
-    session.handle_callback_url(&format!("http://127.0.0.1:{port}{target}")).await.map(|_| ()).map_err(|e| anyhow!("{e}"))
+    let state = sent_state(&session.auth_url).context("the server's sign-in address carries no state")?;
+    let returned = async {
+        loop {
+            let (mut stream, request) = requests.next().await?;
+            if request.method != "GET" || request.path() != "/callback" {
+                respond(&mut stream, "404 Not Found", "", "").await;
+                continue;
+            }
+            if request.query("state").as_deref() != Some(state.as_str()) {
+                respond(&mut stream, "400 Bad Request", "", "").await;
+                continue;
+            }
+            let outcome = match request.query("error") {
+                Some(error) => {
+                    let detail = request.query("error_description").map(|d| format!(" ({})", shown(&d))).unwrap_or_default();
+                    Err(anyhow!("the server refused the sign-in: {}{detail}", shown(&error)))
+                }
+                None => session.handle_callback_url(&format!("http://127.0.0.1:{port}{}", request.target)).await.map(|_| ()).map_err(|e| anyhow!("{e}")),
+            };
+            let page = match &outcome {
+                Ok(()) => crate::consent::done_page(),
+                Err(why) => crate::consent::failed_page(&format!("{why:#}")),
+            };
+            respond(&mut stream, "200 OK", "", &page).await;
+            return outcome;
+        }
+    };
+    tokio::time::timeout(WAIT, returned).await.map_err(|_| anyhow!("nobody answered in the browser"))?
 }
 
 // ---- a small HTTP server, for the consent page and the sign-in's return ----
@@ -205,13 +246,16 @@ impl Http {
     }
 }
 
-/// One request, read whole (headers and a body up to 64 KB), or none.
-async fn read_http(stream: &mut TcpStream) -> Option<Http> {
+/// The most a request's head, and its body, may each weigh.
+const MAX_PART: usize = 64 * 1024;
+
+/// One request, read whole (headers and a body up to 64 KB each), or none.
+async fn read_http<S: tokio::io::AsyncRead + Unpin>(stream: &mut S) -> Option<Http> {
     let mut buf = Vec::new();
     let mut chunk = [0u8; 4096];
     loop {
         let n = tokio::time::timeout(Duration::from_secs(5), stream.read(&mut chunk)).await.ok()?.ok()?;
-        if n == 0 || buf.len() > 65536 {
+        if n == 0 || buf.len() > 2 * MAX_PART {
             return None;
         }
         buf.extend_from_slice(&chunk[..n]);
@@ -221,9 +265,18 @@ async fn read_http(stream: &mut TcpStream) -> Option<Http> {
         let mut first = lines.next()?.split_whitespace();
         let (method, target) = (first.next()?.to_string(), first.next()?.to_string());
         let headers: HashMap<String, String> = lines.filter_map(|l| l.split_once(':')).map(|(k, v)| (k.trim().to_ascii_lowercase(), v.trim().to_string())).collect();
-        let length: usize = headers.get("content-length").and_then(|v| v.parse().ok()).unwrap_or(0);
-        if buf.len() >= end + 4 + length {
-            let body = String::from_utf8_lossy(&buf[end + 4..end + 4 + length]).to_string();
+        // A length that isn't a number, or is more than a form here ever is, ends it:
+        // nothing is added to it or sliced by it before that.
+        let length = match headers.get("content-length") {
+            Some(declared) => declared.parse::<usize>().ok().filter(|length| *length <= MAX_PART)?,
+            None => 0,
+        };
+        if end > MAX_PART {
+            return None;
+        }
+        let whole = end.checked_add(4)?.checked_add(length)?;
+        if buf.len() >= whole {
+            let body = String::from_utf8_lossy(&buf[end + 4..whole]).to_string();
             return Some(Http { method, target, headers, body });
         }
     }
@@ -272,22 +325,6 @@ fn listen(listener: TcpListener, port: u16) -> Requests {
 impl Requests {
     async fn next(&mut self) -> Result<(TcpStream, Http)> {
         self.rx.recv().await.context("the local server stopped")
-    }
-}
-
-/// The request target (`/callback?code=…&state=…`) of the browser's return.
-async fn wait_for_callback(requests: &mut Requests) -> Result<String> {
-    loop {
-        let (mut stream, request) = requests.next().await?;
-        let ours = request.method == "GET" && request.path() == "/callback";
-        let body = if ours { crate::consent::done_page() } else { String::new() };
-        respond(&mut stream, if ours { "200 OK" } else { "404 Not Found" }, "", &body).await;
-        if ours {
-            if request.target.contains("error=") {
-                bail!("the server refused the sign-in: {}", request.target);
-            }
-            return Ok(request.target);
-        }
     }
 }
 
@@ -372,13 +409,28 @@ fn server_name(words: &[String]) -> Result<&String> {
     words.get(2).filter(|w| !w.starts_with("--")).with_context(|| format!("usage: mcp-apps-cli-helper {} <server>", words[1]))
 }
 
-/// The server `signin` or `signout` is about, and its url.
-fn target(args: &crate::Args, words: &[String]) -> Result<(String, String)> {
+/// Refuses, before anything is asked of the person or sent to the server, a
+/// server whose sign-in the helper's connection would never use (mcp.rs,
+/// `can_sign_in`): one that is not reached over streamable HTTP, one with an
+/// `Authorization` header of the person's own, one that is not at an `https`
+/// address or on this machine.
+fn check_entry(name: &str, url: &str, config: &serde_json::Value) -> Result<()> {
+    if crate::config::kind(config) != "http" {
+        bail!("\"{name}\" is not a streamable HTTP server: the helper's own sign-in is only used over that transport");
+    }
+    if crate::mcp::has_own_authorization(config) {
+        bail!("\"{name}\" has an Authorization header in its configuration, which is what gets sent: a sign-in here would never be used");
+    }
+    check_url(name, url)
+}
+
+/// The server `signin` or `signout` is about, its url and its configuration.
+fn target(args: &crate::Args, words: &[String]) -> Result<(String, String, serde_json::Value)> {
     let name = server_name(words)?;
     let cwd = args.cwd.clone().unwrap_or_else(|| std::env::current_dir().unwrap_or_default());
     let entry = crate::config::resolve(args, &cwd, name).map_err(|why| anyhow!("not using MCP server \"{name}\": {why}"))?;
     let url = entry.config["url"].as_str().context("only a server reached by a url needs sign-in")?.to_string();
-    Ok((name.clone(), url))
+    Ok((name.clone(), url, entry.config))
 }
 
 fn flag(words: &[String], name: &str) -> bool {
@@ -402,9 +454,12 @@ fn signed_in(name: &str, place: &Place) {
 
 /// `mcp-apps-cli-helper signin <server> [--yes] [--no-browser] [--token-store keychain|encrypted|file]`
 pub async fn cli(args: crate::Args, words: &[String]) -> Result<()> {
-    let (name, url) = target(&args, words)?;
+    let (name, url, config) = target(&args, words)?;
     let name = name.as_str();
+    check_entry(name, &url, &config)?;
     let kind = vault::chosen(words)?;
+    // `--no-browser`, or MCP_APPS_CLI_NO_BROWSER in the environment: no browser is opened, for the consent or for the server's page.
+    let no_browser = flag(words, "--no-browser") || std::env::var_os("MCP_APPS_CLI_NO_BROWSER").is_some();
     // `--yes`, or `MCP_APPS_CLI_SIGNIN_YES=1` for someone who always wants it
     // (a terminal can't read /config), and `--no-browser`: no consent page.
     let assumed = flag(words, "--yes") || std::env::var("MCP_APPS_CLI_SIGNIN_YES").is_ok_and(|v| !v.is_empty() && v != "0");
@@ -420,13 +475,13 @@ pub async fn cli(args: crate::Args, words: &[String]) -> Result<()> {
                 // Not a task: a read of the terminal that never ends must not hold the process.
                 std::thread::spawn(move || {
                     let mut line = String::new();
-                    if std::io::stdin().lock().read_line(&mut line).is_ok() && std::env::var_os("MCP_APPS_CLI_NO_BROWSER").is_none() {
+                    if std::io::stdin().lock().read_line(&mut line).is_ok() && !no_browser {
                         open_browser(&page);
                     }
                 });
             } else {
                 println!("Review and approve in your browser: {page}");
-                if std::env::var_os("MCP_APPS_CLI_NO_BROWSER").is_none() {
+                if !no_browser {
                     open_browser(page);
                 }
             }
@@ -490,7 +545,7 @@ pub async fn cli(args: crate::Args, words: &[String]) -> Result<()> {
     println!();
     signin(name, &url, place.clone(), |address| {
         println!("Open this address to sign in to {name}:\n{address}");
-        if std::env::var_os("MCP_APPS_CLI_NO_BROWSER").is_none() {
+        if !no_browser {
             open_browser(address);
         }
     })
@@ -664,7 +719,20 @@ fn open_browser(address: &str) {
 
 #[cfg(test)]
 mod tests {
-    use super::allowed;
+    use super::{allowed, read_http};
+
+    // The local server reads what any program on this machine can send it: a length that is
+    // huge, or not a number, ends the request instead of being added to or sliced by.
+    #[tokio::test]
+    async fn a_request_that_declares_an_absurd_length_is_dropped() {
+        let read = async |text: String| read_http(&mut text.as_bytes()).await;
+        for length in [usize::MAX.to_string(), (usize::MAX - 3).to_string(), "65537".to_string(), "-1".to_string(), "many".to_string(), "99999999999999999999999999".to_string()] {
+            assert!(read(format!("POST /decision HTTP/1.1\r\nHost: 127.0.0.1:1\r\nContent-Length: {length}\r\n\r\nt=x")).await.is_none(), "{length}");
+        }
+        let whole = read("POST /decision HTTP/1.1\r\nHost: 127.0.0.1:1\r\nContent-Length: 3\r\n\r\nt=xyz".to_string()).await.expect("a small form is read");
+        assert_eq!((whole.method.as_str(), whole.path(), whole.body.as_str()), ("POST", "/decision", "t=x"));
+        assert_eq!(read("GET /callback?code=c&state=s HTTP/1.1\r\nHost: 127.0.0.1:1\r\n\r\n".to_string()).await.unwrap().query("state").as_deref(), Some("s"));
+    }
 
     // A token goes only over https or to this machine itself, never in the
     // clear over a network.
