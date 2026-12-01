@@ -217,6 +217,18 @@ pub fn kept(name: &str, url: &str) -> Result<Option<Place>> {
     Ok(all_kept(name, url)?.into_iter().next())
 }
 
+/// Held by whoever changes the login of one server at one url (a helper
+/// refreshing its token, `signout`), across processes: a lock on a file
+/// beside the logins, let go when this is dropped. Blocks until it is free.
+pub fn lock(name: &str, url: &str) -> Result<std::fs::File> {
+    let folder = folder().ok_or_else(|| anyhow::anyhow!("no folder to keep the sign-in in"))?;
+    crate::store::private_folder(&folder)?;
+    let path = folder.join(format!("{}.lock", crate::store::file_name(name, url)));
+    let file = std::fs::OpenOptions::new().create(true).truncate(false).write(true).open(path)?;
+    file.lock()?;
+    Ok(file)
+}
+
 /// Refuses early, and says what to do, if `kind` can't be used here.
 pub fn usable(kind: Kind) -> Result<()> {
     if !kind.available() {

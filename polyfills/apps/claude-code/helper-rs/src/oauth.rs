@@ -21,7 +21,13 @@
 //!   the terminal asks the same; `--yes` and `MCP_APPS_CLI_SIGNIN_YES=1` skip
 //!   it (vault.rs for the stores, consent.rs for the page);
 //! - `mcp-apps-cli-helper signout <server>` asks the server to revoke the
-//!   tokens where it offers that (RFC 7009) and deletes them;
+//!   tokens where it offers that (RFC 7009) and deletes them; a login it
+//!   can't read, or that the server didn't revoke, is left in place so the
+//!   person can try again, unless they pass `--local` (delete, ask nothing);
+//!   `--url <address>` deletes the login of a server that is no longer
+//!   configured. A helper that is running reads the login again for each
+//!   request, so it stops with the deletion, and the two hold the same lock
+//!   (vault.rs) so a token being refreshed is never written back after it;
 //! - the mod tells the helper, with each request that names a server, whether
 //!   the person listed it; only then does the helper's connection carry the
 //!   token (refreshed by rmcp when it ends). Nothing is written to Claude
@@ -36,7 +42,7 @@ use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow, bail};
 use async_trait::async_trait;
-use rmcp::transport::auth::{AuthClient, AuthError, AuthorizationManager, AuthorizationRequest, AuthorizationSession, CredentialStore, StoredCredentials};
+use rmcp::transport::auth::{AuthClient, AuthError, AuthorizationManager, AuthorizationRequest, AuthorizationSession, CredentialRefreshGuard, CredentialStore, StoredCredentials};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 
@@ -51,6 +57,20 @@ pub const MORE: &str = "https://github.com/idosal/AgentPolyfill/tree/main/polyfi
 /// The tokens of one server.
 struct TokenStore {
     place: Place,
+    name: String,
+    url: String,
+}
+
+impl TokenStore {
+    fn of(place: Place, name: &str, url: &str) -> Self {
+        TokenStore { place, name: name.to_string(), url: url.to_string() }
+    }
+}
+
+/// The lock on the login of `name` at `url` (vault.rs), taken off the runtime's threads: it can wait.
+async fn locked(name: &str, url: &str) -> Result<std::fs::File> {
+    let (name, url) = (name.to_string(), url.to_string());
+    tokio::task::spawn_blocking(move || vault::lock(&name, &url)).await?
 }
 
 fn failed(error: impl std::fmt::Display) -> AuthError {
@@ -72,6 +92,14 @@ impl CredentialStore for TokenStore {
 
     async fn clear(&self) -> Result<(), AuthError> {
         self.place.delete().map_err(failed)
+    }
+
+    /// Held from before the kept tokens are read until the refreshed ones are
+    /// written: each Claude Code session has a helper of its own with the same
+    /// login, and a refresh token that rotates works once. The second helper
+    /// waits, then reads what the first one wrote. `signout` holds it too.
+    async fn acquire_refresh_guard(&self) -> Result<Option<CredentialRefreshGuard>, AuthError> {
+        locked(&self.name, &self.url).await.map(|lock| Some(CredentialRefreshGuard::new(lock))).map_err(failed)
     }
 }
 
@@ -99,7 +127,7 @@ pub async fn client(name: &str, url: &str) -> Result<Option<AuthClient<reqwest::
     }
     let Some(place) = vault::kept(name, url)? else { return Ok(None) };
     let mut manager = AuthorizationManager::new(url).await.map_err(|e| anyhow!("{e}"))?;
-    manager.set_credential_store(TokenStore { place });
+    manager.set_credential_store(TokenStore::of(place, name, url));
     if !manager.initialize_from_store().await.map_err(|e| anyhow!("{e}"))? {
         return Ok(None);
     }
@@ -111,9 +139,8 @@ pub async fn client(name: &str, url: &str) -> Result<Option<AuthClient<reqwest::
 /// Starts the flow with the server: its metadata, a client registered, and
 /// the address the person opens. The tokens go to `place` when it is done.
 async fn begin(name: &str, url: &str, place: Place, redirect: &str) -> Result<AuthorizationSession> {
-    let _ = name;
     let mut manager = AuthorizationManager::new(url).await.map_err(|e| anyhow!("{e}"))?;
-    manager.set_credential_store(TokenStore { place });
+    manager.set_credential_store(TokenStore::of(place, name, url));
     let found = manager.resolve_metadata().await.map_err(|e| anyhow!("the server's sign-in page was not found: {e}"))?;
     manager.set_metadata(found.metadata);
     let request = AuthorizationRequest::new(redirect.to_string()).with_client_name("mcp-apps-cli");
@@ -339,9 +366,14 @@ pub async fn signin_in_browser(name: &str, url: &str, kind: Kind, ready: impl Fn
     }
 }
 
+/// The server `signin` or `signout` is about.
+fn server_name(words: &[String]) -> Result<&String> {
+    words.get(2).filter(|w| !w.starts_with("--")).with_context(|| format!("usage: mcp-apps-cli-helper {} <server>", words[1]))
+}
+
 /// The server `signin` or `signout` is about, and its url.
 fn target(args: &crate::Args, words: &[String]) -> Result<(String, String)> {
-    let name = words.get(2).filter(|w| !w.starts_with("--")).with_context(|| format!("usage: mcp-apps-cli-helper {} <server>", words[1]))?;
+    let name = server_name(words)?;
     let cwd = args.cwd.clone().unwrap_or_else(|| std::env::current_dir().unwrap_or_default());
     let entry = crate::config::resolve(args, &cwd, name).map_err(|why| anyhow!("not using MCP server \"{name}\": {why}"))?;
     let url = entry.config["url"].as_str().context("only a server reached by a url needs sign-in")?.to_string();
@@ -350,6 +382,11 @@ fn target(args: &crate::Args, words: &[String]) -> Result<(String, String)> {
 
 fn flag(words: &[String], name: &str) -> bool {
     words.iter().any(|w| w == name)
+}
+
+/// The word after `name`, if both are there.
+fn value(words: &[String], name: &str) -> Option<String> {
+    words.iter().position(|w| w == name).and_then(|i| words.get(i + 1)).cloned()
 }
 
 /// The final lines of a sign-in that worked.
@@ -370,6 +407,9 @@ pub async fn cli(args: crate::Args, words: &[String]) -> Result<()> {
     // `--yes`, or `MCP_APPS_CLI_SIGNIN_YES=1` for someone who always wants it
     // (a terminal can't read /config), and `--no-browser`: no consent page.
     let assumed = flag(words, "--yes") || std::env::var("MCP_APPS_CLI_SIGNIN_YES").is_ok_and(|v| !v.is_empty() && v != "0");
+    // The login this sign-in will replace, if the same store holds one: read
+    // now, revoked once the new one is kept (`retire_earlier`).
+    let replaced = Place::of(kind, name, &url, vault::passphrase()).and_then(|place| place.read().ok().flatten());
     if !assumed && !flag(words, "--no-browser") {
         let interactive = std::io::stdin().is_terminal();
         let place = signin_in_browser(name, &url, kind, |page| {
@@ -394,7 +434,7 @@ pub async fn cli(args: crate::Args, words: &[String]) -> Result<()> {
         match place {
             Some(place) => {
                 signed_in(name, &place);
-                retire_others(name, &url, &place).await;
+                retire_earlier(name, &url, &place, replaced).await;
             }
             None => println!("Not signed in to {name}."),
         }
@@ -455,65 +495,138 @@ pub async fn cli(args: crate::Args, words: &[String]) -> Result<()> {
     })
     .await?;
     signed_in(name, &place);
-    retire_others(name, &url, &place).await;
+    retire_earlier(name, &url, &place, replaced).await;
     Ok(())
 }
 
-/// Asks the server to revoke the tokens in `path` (RFC 7009): what to say about it.
-async fn revoke(name: &str, url: &str, place: &Place) -> String {
-    let none = format!("{name} offers no way to revoke from here: remove \"mcp-apps-cli\" in its connected apps.");
-    let Ok(Some(kept)) = place.read() else { return none };
-    let attempt = async {
-        let manager = AuthorizationManager::new(url).await.map_err(|e| anyhow!("{e}"))?;
-        let found = manager.resolve_metadata().await.map_err(|e| anyhow!("{e}"))?;
-        let Some(endpoint) = found.metadata.additional_fields.get("revocation_endpoint").and_then(|v| v.as_str()).map(str::to_string) else { return Ok(false) };
-        if !allowed(&endpoint) {
-            bail!("its revocation address is {endpoint}, not https");
+/// What came of asking a server to revoke a login.
+enum Revocation {
+    Asked,
+    /// The server publishes no revocation endpoint.
+    NotOffered,
+    /// The login couldn't be read, so there was nothing to send.
+    Unreadable(anyhow::Error),
+    /// The server was asked and didn't do it, or couldn't be reached.
+    Failed(anyhow::Error),
+}
+
+const ELSEWHERE: &str = "remove \"mcp-apps-cli\" in its connected apps";
+
+/// Asks the server at `url` to revoke the tokens of the login `kept` (RFC
+/// 7009), the refresh token first. False: it offers no way to.
+async fn revoke_tokens(url: &str, kept: &serde_json::Value) -> Result<bool> {
+    let manager = AuthorizationManager::new(url).await.map_err(|e| anyhow!("{e}"))?;
+    let found = manager.resolve_metadata().await.map_err(|e| anyhow!("{e}"))?;
+    let Some(endpoint) = found.metadata.additional_fields.get("revocation_endpoint").and_then(|v| v.as_str()).map(str::to_string) else { return Ok(false) };
+    if !allowed(&endpoint) {
+        bail!("its revocation address is {endpoint}, not https");
+    }
+    let http = reqwest::Client::builder().timeout(Duration::from_secs(10)).redirect(reqwest::redirect::Policy::none()).build()?;
+    let client_id = kept["client_id"].as_str().unwrap_or_default();
+    for (hint, field) in [("refresh_token", "refresh_token"), ("access_token", "access_token")] {
+        let Some(token) = kept["token_response"][field].as_str() else { continue };
+        let body = url::form_urlencoded::Serializer::new(String::new()).append_pair("token", token).append_pair("token_type_hint", hint).append_pair("client_id", client_id).finish();
+        let sent = http.post(&endpoint).header(reqwest::header::CONTENT_TYPE, "application/x-www-form-urlencoded").body(body).send().await?;
+        if !sent.status().is_success() {
+            bail!("it answered {}", sent.status());
         }
-        let http = reqwest::Client::builder().timeout(Duration::from_secs(10)).redirect(reqwest::redirect::Policy::none()).build()?;
-        let client_id = kept["client_id"].as_str().unwrap_or_default();
-        for (hint, field) in [("refresh_token", "refresh_token"), ("access_token", "access_token")] {
-            let Some(token) = kept["token_response"][field].as_str() else { continue };
-            let body = url::form_urlencoded::Serializer::new(String::new()).append_pair("token", token).append_pair("token_type_hint", hint).append_pair("client_id", client_id).finish();
-            let sent = http.post(&endpoint).header(reqwest::header::CONTENT_TYPE, "application/x-www-form-urlencoded").body(body).send().await?;
-            if !sent.status().is_success() {
-                bail!("it answered {}", sent.status());
-            }
-        }
-        Ok::<bool, anyhow::Error>(true)
+    }
+    Ok(true)
+}
+
+/// Asks the server to revoke the login kept in `place`.
+async fn revoke(url: &str, place: &Place) -> Revocation {
+    let kept = match place.read() {
+        Ok(Some(kept)) => kept,
+        Ok(None) => return Revocation::Unreadable(anyhow!("what is kept there is not a login")),
+        Err(why) => return Revocation::Unreadable(why),
     };
-    match attempt.await {
-        Ok(true) => format!("Asked {name} to revoke the tokens."),
-        Ok(false) => none,
-        Err(why) => format!("{name} did not revoke the tokens ({why}): remove \"mcp-apps-cli\" in its connected apps."),
+    match revoke_tokens(url, &kept).await {
+        Ok(true) => Revocation::Asked,
+        Ok(false) => Revocation::NotOffered,
+        Err(why) => Revocation::Failed(why),
     }
 }
 
-/// `mcp-apps-cli-helper signout <server> [--mcp-config …] [--cwd …]`
+fn deleted(place: &Place) {
+    match place {
+        Place::File(path) | Place::Encrypted(path, _) => println!("Deleted {}", path.display()),
+        Place::Keychain(_) => println!("Removed the tokens from the macOS Keychain."),
+    }
+}
+
+/// `mcp-apps-cli-helper signout <server> [--local] [--url <address>] [--mcp-config …] [--cwd …]`
+///
+/// The server is asked to revoke the tokens, then they are deleted. A login
+/// that can't be read (an encrypted file without its passphrase), or that the
+/// server didn't revoke, is left where it is: deleting it would leave a grant
+/// alive with nothing left to end it with. `--local` deletes without asking
+/// the server. `--url` is for a login whose server is no longer in the
+/// configuration, or no longer allowed, or now at another address: it names
+/// the address the login was made for, and nothing is sent to it.
 pub async fn signout(args: crate::Args, words: &[String]) -> Result<()> {
-    let (name, url) = target(&args, words)?;
+    let name = server_name(words)?.clone();
+    let named = value(words, "--url");
+    let local = flag(words, "--local") || named.is_some();
+    let url = match named {
+        Some(url) => url,
+        None => {
+            let hint = format!("to delete a login kept for a server that is no longer configured or allowed, name its address: mcp-apps-cli-helper signout {name} --url <address> (nothing is sent to it)");
+            target(&args, words).map_err(|why| anyhow!("{why:#}; {hint}"))?.1
+        }
+    };
     // Wherever it is kept: a login made before the store setting changed counts too.
     let places = vault::all_kept(&name, &url)?;
     if places.is_empty() {
         println!("Not signed in to {name}: nothing to delete.");
         return Ok(());
     }
+    // No helper refreshes this login while it is revoked and deleted, or writes it back after.
+    let _lock = locked(&name, &url).await?;
+    let mut left = 0;
     for place in places {
-        println!("{}", revoke(&name, &url, &place).await);
-        place.delete().map_err(|why| anyhow!("deleting the tokens from {}: {why}", place.describe()))?;
-        match &place {
-            Place::File(path) | Place::Encrypted(path, _) => println!("Deleted {}", path.display()),
-            Place::Keychain(_) => println!("Removed the tokens from the macOS Keychain."),
+        let again = format!("or delete it without asking {name}: mcp-apps-cli-helper signout {name} --local");
+        if local {
+            println!("{name} was not asked to revoke the tokens: {ELSEWHERE}.");
+        } else {
+            match revoke(&url, &place).await {
+                Revocation::Asked => println!("Asked {name} to revoke the tokens."),
+                Revocation::NotOffered => println!("{name} offers no way to revoke from here: {ELSEWHERE}."),
+                Revocation::Unreadable(why) => {
+                    println!("The login in the {} was left in place: it can't be read, so {name} was not asked to revoke it ({why:#}). Run signout again once it can, {again}", place.short());
+                    left += 1;
+                    continue;
+                }
+                Revocation::Failed(why) => {
+                    println!("The login in the {} was left in place: {name} did not revoke the tokens ({why:#}). Run signout again later, {again}", place.short());
+                    left += 1;
+                    continue;
+                }
+            }
         }
+        place.delete().map_err(|why| anyhow!("deleting the tokens from {}: {why}", place.describe()))?;
+        deleted(&place);
+    }
+    if left > 0 {
+        bail!("still signed in to {name}: {left} login{} left in place", if left == 1 { "" } else { "s" });
     }
     Ok(())
 }
 
-/// After a sign-in into `kept`: the same server's login kept anywhere else
-/// (made before the store setting changed) is revoked and removed, so one
-/// login is active. One that can't be opened (an encrypted file without its
-/// passphrase) is left alone, and said.
-async fn retire_others(name: &str, url: &str, kept: &Place) {
+/// After a sign-in into `kept`, so that one login is active: the login it
+/// replaced in the same store (`replaced`, read before it was written over)
+/// is revoked, and the same server's login kept in another store (made before
+/// the store setting changed) is revoked and removed. One that can't be
+/// opened (an encrypted file without its passphrase) or that the server
+/// didn't revoke is left alone, and said: `signout` finds it.
+async fn retire_earlier(name: &str, url: &str, kept: &Place, replaced: Option<serde_json::Value>) {
+    if let Some(replaced) = replaced.filter(|old| old["token_response"].is_object()) {
+        match revoke_tokens(url, &replaced).await {
+            Ok(true) => println!("Asked {name} to revoke the login this one replaces."),
+            Ok(false) => println!("{name} offers no way to revoke the login this one replaces: {ELSEWHERE} (the older entry)."),
+            Err(why) => println!("{name} did not revoke the login this one replaces ({why:#}): {ELSEWHERE} (the older entry)."),
+        }
+    }
     let others = match vault::all_kept(name, url) {
         Ok(places) => places,
         Err(why) => {
@@ -522,11 +635,14 @@ async fn retire_others(name: &str, url: &str, kept: &Place) {
         }
     };
     for place in others.into_iter().filter(|p| p.kind() != kept.kind()) {
-        if let Err(why) = place.read() {
-            println!("An earlier login in the {} was left in place: {why:#}", place.short());
-            continue;
-        }
-        let said = revoke(name, url, &place).await;
+        let said = match revoke(url, &place).await {
+            Revocation::Asked => format!("Asked {name} to revoke the tokens."),
+            Revocation::NotOffered => format!("{name} offers no way to revoke from here: {ELSEWHERE}."),
+            Revocation::Unreadable(why) | Revocation::Failed(why) => {
+                println!("An earlier login in the {} was left in place: {why:#}. To end it: mcp-apps-cli-helper signout {name}", place.short());
+                continue;
+            }
+        };
         match place.delete() {
             Ok(()) => println!("Removed the earlier login kept in the {}. {said}", place.short()),
             Err(why) => println!("The earlier login in the {} could not be removed: {why:#}", place.short()),

@@ -661,6 +661,12 @@ impl Drop for OAuthServer {
     }
 }
 
+/// The logins kept in this world, by file name (a lock file beside them is not one).
+fn logins(w: &World) -> Vec<String> {
+    let names = |dir: std::fs::ReadDir| dir.flatten().map(|e| e.file_name().to_string_lossy().to_string()).filter(|n| !n.ends_with(".lock")).collect();
+    std::fs::read_dir(w.root.join("tokens")).map(names).unwrap_or_default()
+}
+
 /// `mcp-apps-cli-helper <word> docs …`, run as from a terminal: no plugin
 /// folder named, nothing on stdin.
 fn terminal(w: &World, args: &[&str]) -> Command {
@@ -762,7 +768,7 @@ fn the_own_sign_in_is_opt_in_and_a_listed_server_is_discovered_after_signin_in_e
         let said = String::from_utf8_lossy(&out.stdout).to_string();
         assert!(out.status.success() && said.contains("Asked docs to revoke the tokens.") && said.contains("Deleted "), "{serves}: {said} {}", String::from_utf8_lossy(&out.stderr));
         assert!(requests().contains("200 POST /revoke no revoke\n"), "{serves}: {}", requests());
-        assert!(std::fs::read_dir(w.root.join("tokens")).unwrap().next().is_none(), "{serves}: the file is still there");
+        assert!(logins(&w).is_empty(), "{serves}: the file is still there");
         let why = refused(&w.discover_listed(&["docs"], true), "docs");
         assert!(why.contains("signed out or expired"), "{serves}: {why}");
     }
@@ -799,7 +805,7 @@ fn signout_says_when_the_server_cannot_revoke() {
     let out = terminal(&w, &["signout", "docs"]).output().unwrap();
     let said = String::from_utf8_lossy(&out.stdout).to_string();
     assert!(said.contains("docs offers no way to revoke from here: remove \"mcp-apps-cli\" in its connected apps.") && said.contains("Deleted "), "{said}");
-    assert!(std::fs::read_dir(w.root.join("tokens")).unwrap().next().is_none());
+    assert!(logins(&w).is_empty());
     // Nothing left to sign out of.
     let again = String::from_utf8_lossy(&terminal(&w, &["signout", "docs"]).output().unwrap().stdout).to_string();
     assert!(again.contains("Not signed in to docs: nothing to delete."), "{again}");
@@ -872,7 +878,7 @@ fn the_consent_page_is_answered_in_the_browser_and_a_refusal_keeps_nothing() {
     assert!(child.wait().unwrap().success());
     let out: Vec<String> = lines.by_ref().map_while(Result::ok).collect();
     assert!(out.iter().any(|l| l.contains("Signed in to docs. The login is kept in the plain file.")), "{out:?}");
-    assert_eq!(std::fs::read_dir(w.root.join("tokens")).unwrap().count(), 1);
+    assert_eq!(logins(&w).len(), 1);
     // The page is gone with the answer.
     assert!(Command::new("node").arg(oauth_script()).args(["consent", &page, "refuse"]).output().map_or(true, |o| !o.status.success()));
 }
@@ -945,7 +951,7 @@ fn changing_the_store_setting_keeps_one_login_and_signout_removes_every_copy() {
     let server = OAuthServer::start(&w, "modern");
     let requests = || std::fs::read_to_string(w.marker("oauth-requests")).unwrap_or_default();
     w.claude_json(json!({"docs": {"type": "http", "url": server.url}}), json!({}));
-    let tokens = || -> Vec<String> { std::fs::read_dir(w.root.join("tokens")).map(|d| d.flatten().map(|e| e.file_name().to_string_lossy().to_string()).collect()).unwrap_or_default() };
+    let tokens = || logins(&w);
     let browser_signed_in = |env: &[(&str, &str)], file_store: bool| {
         let (mut child, page, _lines) = browser_signin_with(&w, file_store, env);
         let (ok, said) = browser_plays(&page, &["accept"]);
@@ -990,10 +996,10 @@ fn an_encrypted_sign_in_is_made_in_the_page_and_read_with_the_passphrase() {
     let (ok, said) = browser_plays(&page, &["accept"]);
     assert!(ok && said.contains("saved:encrypted no-store-choice") && said.contains("answered 200 signed-in"), "{said}");
     assert!(child.wait().unwrap().success());
-    let files: Vec<_> = std::fs::read_dir(w.root.join("tokens")).unwrap().flatten().collect();
+    let files = logins(&w);
     assert_eq!(files.len(), 1);
-    let on_disk = std::fs::read_to_string(files[0].path()).unwrap();
-    assert!(files[0].file_name().to_string_lossy().ends_with(".enc") && !on_disk.contains("access_token") && !on_disk.contains("client_id"), "{on_disk}");
+    let on_disk = std::fs::read_to_string(w.root.join("tokens").join(&files[0])).unwrap();
+    assert!(files[0].ends_with(".enc") && !on_disk.contains("access_token") && !on_disk.contains("client_id"), "{on_disk}");
 
     // Without the passphrase: said, not guessed.
     let without = w.discover_with(&["docs"], true, &[]);
@@ -1005,8 +1011,70 @@ fn an_encrypted_sign_in_is_made_in_the_page_and_read_with_the_passphrase() {
     assert_eq!(docs["ok"], true, "{docs}");
     assert_eq!(docs["tools"]["show"]["resourceUri"], "ui://demo/view.html", "{docs}");
 
+    // Signing out without the passphrase: the login can't be read, so the server can't be
+    // asked to revoke it. It is left in place, and said, rather than deleted with the grant alive.
+    let kept = || logins(&w).len();
+    let out = terminal_with(&w, &["signout", "docs"], false).output().unwrap();
+    let said = String::from_utf8_lossy(&out.stdout).to_string();
+    assert!(!out.status.success() && said.contains("left in place") && said.contains("signout docs --local"), "{said} {}", String::from_utf8_lossy(&out.stderr));
+    assert_eq!(kept(), 1);
+
     let out = terminal_with(&w, &["signout", "docs"], false).env("MCP_APPS_CLI_PASSPHRASE", "correct horse battery").output().unwrap();
     let said = String::from_utf8_lossy(&out.stdout).to_string();
     assert!(said.contains("Asked docs to revoke the tokens.") && said.contains("Deleted "), "{said}");
-    assert_eq!(std::fs::read_dir(w.root.join("tokens")).unwrap().count(), 0);
+    assert_eq!(kept(), 0);
+}
+
+/// `signin docs --yes` from a terminal, the person's browser played by node: what it printed after the address.
+fn terminal_signin(w: &World) -> String {
+    let mut signin = terminal(w, &["signin", "docs", "--yes"]).stdout(Stdio::piped()).spawn().unwrap();
+    let mut lines = BufReader::new(signin.stdout.take().unwrap()).lines();
+    let address = loop {
+        if lines.next().expect("signin shows an address").unwrap().starts_with("Open this address") {
+            break lines.next().unwrap().unwrap();
+        }
+    };
+    assert!(Command::new("node").arg(oauth_script()).args(["browse", &address]).output().unwrap().status.success());
+    let rest: Vec<String> = lines.map_while(Result::ok).collect();
+    assert!(signin.wait().unwrap().success(), "{rest:?}");
+    rest.join("\n")
+}
+
+// Signing in again where a login is already kept revokes the one it replaces
+// (it would otherwise stay alive at the server with nothing left to end it
+// with). `signout --local` deletes without asking the server. And a login
+// whose server has left the configuration is still reached, by its address,
+// with nothing sent.
+#[test]
+fn a_new_signin_revokes_the_login_it_replaces_and_signout_reaches_one_whose_server_is_gone() {
+    let w = World::new("signout-gone");
+    let server = OAuthServer::start(&w, "modern");
+    let revokes = || std::fs::read_to_string(w.marker("oauth-requests")).unwrap_or_default().matches("POST /revoke").count();
+    let kept = || logins(&w).len();
+    w.claude_json(json!({"docs": {"type": "http", "url": server.url}}), json!({}));
+    let first = terminal_signin(&w);
+    assert!(!first.contains("replaces") && revokes() == 0, "{first}");
+    // Again, into the same store: one login kept, the earlier one revoked (its refresh token, then its access token).
+    let second = terminal_signin(&w);
+    assert!(second.contains("Asked docs to revoke the login this one replaces."), "{second}");
+    assert_eq!((kept(), revokes()), (1, 2));
+
+    // `--local`: deleted, the server not asked.
+    let out = terminal(&w, &["signout", "docs", "--local"]).output().unwrap();
+    let said = String::from_utf8_lossy(&out.stdout).to_string();
+    assert!(out.status.success() && said.contains("docs was not asked to revoke the tokens") && said.contains("Deleted "), "{said}");
+    assert_eq!((kept(), revokes()), (0, 2));
+
+    // The server leaves the configuration with a login still kept.
+    terminal_signin(&w);
+    w.claude_json(json!({}), json!({}));
+    let out = terminal(&w, &["signout", "docs"]).output().unwrap();
+    let why = String::from_utf8_lossy(&out.stderr).to_string();
+    assert!(!out.status.success() && why.contains("signout docs --url <address>"), "{why}");
+    assert_eq!(kept(), 1);
+    let before = revokes();
+    let out = terminal(&w, &["signout", "docs", "--url", &server.url]).output().unwrap();
+    let said = String::from_utf8_lossy(&out.stdout).to_string();
+    assert!(out.status.success() && said.contains("was not asked to revoke") && said.contains("Deleted "), "{said} {}", String::from_utf8_lossy(&out.stderr));
+    assert_eq!((kept(), revokes()), (0, before));
 }

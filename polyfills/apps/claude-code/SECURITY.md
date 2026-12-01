@@ -125,8 +125,16 @@ file: the encrypted file protects the tokens at rest, and is not the
 Keychain's equal. A
 connection that carries a token follows no redirect, and says once a session,
 in the debug log, that it is using its own sign-in. `signout <server>` asks the
-server to revoke the tokens where it offers that (RFC 7009) and deletes them;
-taking the server off the setting stops their use at once. These are the
+server to revoke the tokens where it offers that (RFC 7009) and deletes them.
+A running helper reads the kept login for each request and holds no copy of
+it, so it stops with the deletion; a refresh and `signout` hold the same lock
+on a file beside the logins, so a token being refreshed is never written back
+after it, and two sessions never spend the same rotating refresh token. A
+login that can't be read, or that the server didn't revoke, is left in place
+(`--local` deletes it without asking the server; `--url <address>` reaches the
+login of a server that has left the configuration, sending nothing). A new
+sign-in revokes the login it replaces.
+Taking the server off the setting stops the use of its tokens at once. These are the
 helper's own tokens, issued to it by the server: Claude Code's are still never
 read.
 

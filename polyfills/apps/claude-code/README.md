@@ -193,9 +193,17 @@ Or remove it with `claude plugin uninstall mcp-apps-cli@agent-polyfill`.
     managed MCP policy, or an allow or deny list for MCP servers, the helper
     uses no server at all, so this is off there too. The server's
     administrators see a client named `mcp-apps-cli`.
-  - **To end it:** `mcp-apps-cli-helper signout <server>` deletes the tokens
-    and asks the server to revoke them where it offers that; removing the
-    server from the setting stops their use at once.
+  - **To end it:** `mcp-apps-cli-helper signout <server>` asks the server to
+    revoke the tokens where it offers that, then deletes them. A helper that
+    is running reads the login for each request, so it stops with the
+    deletion, and can't write a refreshed token back after it. A login that
+    can't be read (an encrypted file without its passphrase), or that the
+    server didn't revoke, is left in place and said, so you can try again:
+    `--local` deletes it without asking the server. For a server that has left
+    your configuration, `signout <server> --url <address>` deletes the login
+    made for that address (nothing is sent). Signing in again revokes the
+    login it replaces. Removing the server from the setting stops the use of
+    its tokens at once.
 
   `signin` prints one line ("Press Enter to review and approve in your
   browser"), then serves a small consent page on a loopback address of its own

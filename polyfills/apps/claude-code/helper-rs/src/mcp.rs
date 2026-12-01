@@ -792,16 +792,24 @@ mod tests {
             assert!(!clients.uses_own_sign_in("docs"));
             let off = clients.read_resource("docs", view.clone(), None).await.expect_err("the token was used after the name was taken off the list");
             assert!(format!("{off:#}").contains("Servers that need sign-in"), "{serves}: {off:#}");
-        }
-        // Each sign-in is in one file only this user can read.
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let files: Vec<_> = std::fs::read_dir(dir.join("tokens")).unwrap().flatten().collect();
-            assert_eq!(files.len(), modes.len());
-            for file in files {
-                assert_eq!(file.metadata().unwrap().permissions().mode() & 0o777, 0o600);
+
+            // The sign-in is in one file only this user can read.
+            let place = crate::vault::Place::of(crate::vault::Kind::File, "docs", &server.url, None).unwrap();
+            #[cfg(unix)]
+            if let crate::vault::Place::File(path) = &place {
+                use std::os::unix::fs::PermissionsExt;
+                assert_eq!(path.metadata().unwrap().permissions().mode() & 0o777, 0o600);
             }
+            // Signed out elsewhere (`signout` deletes the login): a helper that is running, with
+            // a connection open and a token it used a moment ago, sends nothing more with it.
+            clients.set_own_sign_in("docs", true).await;
+            clients.read_resource("docs", view.clone(), None).await.unwrap_or_else(|e| panic!("listed again: {e:#}; {}", seen()));
+            let sent = server.requests().iter().filter(|r| r.contains(" yes ")).count();
+            place.delete().unwrap();
+            let out = clients.read_resource("docs", view.clone(), None).await.expect_err("the token was used after the login was deleted");
+            assert!(format!("{out:#}").contains("signed out or expired"), "{serves}: {out:#}");
+            assert_eq!(server.requests().iter().filter(|r| r.contains(" yes ")).count(), sent, "{}", seen());
+            assert!(!place.exists().unwrap(), "{serves}: the deleted login was written back");
         }
         let _ = std::fs::remove_dir_all(&dir);
     }
