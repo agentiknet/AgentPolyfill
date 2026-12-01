@@ -918,6 +918,8 @@ fn the_terminal_shows_the_summary_and_the_details_behind_a_question_mark() {
     }
     let out = command.output().unwrap();
     let said = String::from_utf8_lossy(&out.stdout).to_string();
+    // 124: the command was still running after the script's 30 seconds, and was killed.
+    assert_eq!(out.status.code(), Some(0), "{said}");
     let first = said.find("[y/N/?]").expect(&said);
     let second = said[first + 7..].find("[y/N/?]").expect(&said);
     assert!(said.contains("wants to use your docs account") && said.contains("Not encrypted"), "{said}");
