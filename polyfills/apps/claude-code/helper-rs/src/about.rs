@@ -12,11 +12,20 @@
 //!   `scopes_supported` when the resource names none.
 //!
 //! A field the server does not publish stays empty and the page leaves it
-//! out. An icon is downloaded here (https or this machine, small, an image
-//! type) and embedded as a `data:` URL, so the page itself loads nothing
-//! from elsewhere. Every request is short, follows no redirect, sends no
-//! credential, and a failure only means less is shown.
+//! out. An icon is downloaded here (small, an image type) and embedded as a
+//! `data:` URL, so the page itself loads nothing from elsewhere. Every request
+//! is short, follows no redirect, sends no credential, and a failure only
+//! means less is shown.
+//!
+//! All of this happens before the person has agreed to anything, and the
+//! addresses come from the server, so where a request may go is narrow
+//! (`destination`): the server's own origin, which the person configured, for
+//! its metadata and its icon; and, for the authorization server's metadata
+//! only, another origin over `https` whose name resolves to public addresses
+//! alone (never this machine, a private network or a link-local address), the
+//! request then going to the addresses that were checked.
 
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::time::Duration;
 
 use base64::{Engine, engine::general_purpose::STANDARD as B64};
@@ -57,8 +66,83 @@ fn scope_list(value: &Value) -> Vec<String> {
     all.filter(|s| !s.is_empty() && s.len() <= 80 && !s.chars().any(|c| c.is_control() || c.is_whitespace())).take(30).map(str::to_string).collect()
 }
 
+fn builder() -> reqwest::ClientBuilder {
+    reqwest::Client::builder().timeout(Duration::from_secs(4)).redirect(reqwest::redirect::Policy::none()).pool_max_idle_per_host(0)
+}
+
 fn client() -> Option<reqwest::Client> {
-    reqwest::Client::builder().timeout(Duration::from_secs(4)).redirect(reqwest::redirect::Policy::none()).pool_max_idle_per_host(0).build().ok()
+    builder().build().ok()
+}
+
+fn same_origin(a: &url::Url, b: &url::Url) -> bool {
+    a.scheme() == b.scheme() && a.host_str().zip(b.host_str()).is_some_and(|(a, b)| a.eq_ignore_ascii_case(b)) && a.port_or_known_default() == b.port_or_known_default()
+}
+
+/// An address out on the internet: not this machine, a private network, a
+/// link-local address (cloud metadata lives there), carrier-grade NAT, or any
+/// other reserved range.
+fn public_v4(ip: Ipv4Addr) -> bool {
+    let o = ip.octets();
+    !(ip.is_private()
+        || ip.is_loopback()
+        || ip.is_link_local()
+        || ip.is_broadcast()
+        || ip.is_unspecified()
+        || ip.is_multicast()
+        || ip.is_documentation()
+        || o[0] == 0
+        || o[0] >= 240
+        || (o[0] == 100 && (64..=127).contains(&o[1]))
+        || (o[0] == 192 && o[1] == 0 && o[2] == 0)
+        || (o[0] == 198 && matches!(o[1], 18 | 19)))
+}
+
+fn public(ip: IpAddr) -> bool {
+    let v6: Ipv6Addr = match ip {
+        IpAddr::V4(v4) => return public_v4(v4),
+        IpAddr::V6(v6) => v6,
+    };
+    let [a, b, c, d, e, f, g, h] = v6.segments();
+    // An IPv4 address carried in an IPv6 one (mapped, compatible, NAT64, 6to4) is judged as itself.
+    let low = Ipv4Addr::from((u32::from(g) << 16) | u32::from(h));
+    match [a, b, c, d, e, f] {
+        [0, 0, 0, 0, 0, 0xffff] | [0x64, 0xff9b, 0, 0, 0, 0] => return public_v4(low),
+        [0, 0, 0, 0, 0, 0] => return !v6.is_loopback() && !v6.is_unspecified() && public_v4(low),
+        [0x2002, ..] => return public_v4(Ipv4Addr::from((u32::from(b) << 16) | u32::from(c))),
+        _ => {}
+    }
+    // Multicast, link-local, unique local, Teredo, local-use NAT64, documentation.
+    !(v6.is_multicast() || (a & 0xffc0) == 0xfe80 || (a & 0xfe00) == 0xfc00 || (a == 0x2001 && b == 0) || (a == 0x64 && b == 0xff9b && c == 1) || (a == 0x2001 && b == 0xdb8))
+}
+
+/// Where a request may go, and with what: `server` is the address the person
+/// configured. Its own origin always (the default client). With `elsewhere`,
+/// another origin too, over `https` and only if every address its name gives
+/// is a public one: the client returned connects to those addresses and no
+/// others, so a second, different answer from the name service changes
+/// nothing. None: the request is not made.
+async fn destination(server: &url::Url, address: &str, elsewhere: bool) -> Option<(url::Url, Option<reqwest::Client>)> {
+    let target = url::Url::parse(address).ok()?;
+    if same_origin(server, &target) {
+        return Some((target, None));
+    }
+    if !elsewhere || target.scheme() != "https" {
+        return None;
+    }
+    let port = target.port_or_known_default()?;
+    match target.host()? {
+        url::Host::Ipv4(ip) => public_v4(ip).then_some((target, None)),
+        url::Host::Ipv6(ip) => public(IpAddr::V6(ip)).then_some((target, None)),
+        url::Host::Domain(name) => {
+            let name = name.to_string();
+            let found: Vec<SocketAddr> = tokio::net::lookup_host((name.as_str(), port)).await.ok()?.collect();
+            if found.is_empty() || !found.iter().all(|a| public(a.ip())) {
+                return None;
+            }
+            let pinned = builder().resolve_to_addrs(&name, &found).build().ok()?;
+            Some((target, Some(pinned)))
+        }
+    }
 }
 
 /// A body of at most `LIMIT` bytes; None when it is larger.
@@ -73,11 +157,9 @@ async fn body(mut response: reqwest::Response) -> Option<Vec<u8>> {
     Some(out)
 }
 
-async fn get_json(http: &reqwest::Client, address: &str) -> Option<Value> {
-    if !crate::oauth::allowed(address) {
-        return None;
-    }
-    let response = http.get(address).header("accept", "application/json").send().await.ok()?;
+async fn get_json(http: &reqwest::Client, server: &url::Url, address: &str, elsewhere: bool) -> Option<Value> {
+    let (target, pinned) = destination(server, address, elsewhere).await?;
+    let response = pinned.as_ref().unwrap_or(http).get(target).header("accept", "application/json").send().await.ok()?;
     if !response.status().is_success() {
         return None;
     }
@@ -99,8 +181,9 @@ fn server_info(answer: &[u8]) -> Option<Value> {
 }
 
 /// The icon to show out of `serverInfo.icons`: not made for a dark background,
-/// as the page is light; embedded as a `data:` URL.
-async fn icon(http: &reqwest::Client, icons: &Value) -> Option<String> {
+/// as the page is light; embedded as a `data:` URL. One that is not inline is
+/// downloaded from the server's own origin only.
+async fn icon(http: &reqwest::Client, server: &url::Url, icons: &Value) -> Option<String> {
     let list: Vec<&Value> = icons.as_array()?.iter().filter(|i| i.get("theme").and_then(Value::as_str) != Some("dark")).collect();
     for entry in list.into_iter().take(4) {
         let Some(src) = entry.get("src").and_then(Value::as_str) else { continue };
@@ -111,10 +194,8 @@ async fn icon(http: &reqwest::Client, icons: &Value) -> Option<String> {
             }
             continue;
         }
-        if !crate::oauth::allowed(src) {
-            continue;
-        }
-        let Ok(response) = http.get(src).send().await else { continue };
+        let Some((target, _)) = destination(server, src, false).await else { continue };
+        let Ok(response) = http.get(target).send().await else { continue };
         let kind = response.headers().get("content-type").and_then(|v| v.to_str().ok()).unwrap_or("").split(';').next().unwrap_or("").trim().to_ascii_lowercase();
         if response.status().is_success()
             && shown(&kind)
@@ -158,18 +239,19 @@ pub async fn fetch(url: &str) -> About {
             about.description = text(&info, "description");
             about.website = link(&info, "websiteUrl");
             if let Some(icons) = info.get("icons") {
-                about.icon = icon(&http, icons).await;
+                about.icon = icon(&http, &parsed, icons).await;
             }
         }
     }
 
-    // The protected resource metadata: the address the 401 names, else the well-known ones.
+    // The protected resource metadata: the address the 401 names, else the
+    // well-known ones; on the server's own origin in each case.
     let mut resource = None;
     let mut candidates: Vec<String> = pointer.into_iter().collect();
     candidates.push(well_known(&parsed, true));
     candidates.push(well_known(&parsed, false));
     for address in candidates {
-        if let Some(found) = get_json(&http, &address).await.filter(Value::is_object) {
+        if let Some(found) = get_json(&http, &parsed, &address, false).await.filter(Value::is_object) {
             resource = Some(found);
             break;
         }
@@ -183,12 +265,13 @@ pub async fn fetch(url: &str) -> About {
         about.terms = link(resource, "resource_tos_uri");
         about.scopes = scope_list(resource);
         if about.scopes.is_empty() {
-            // The authorization server's list (RFC 8414), when the resource names none.
+            // The authorization server's list (RFC 8414), when the resource names none: the one
+            // request that may leave the server's origin, to a public address only.
             let issuer = resource.get("authorization_servers").and_then(Value::as_array).and_then(|a| a.first()).and_then(Value::as_str).and_then(|s| url::Url::parse(s).ok());
             if let Some(mut issuer) = issuer {
                 let path = issuer.path().trim_end_matches('/').to_string();
                 issuer.set_path(&format!("/.well-known/oauth-authorization-server{path}"));
-                if let Some(meta) = get_json(&http, issuer.as_str()).await {
+                if let Some(meta) = get_json(&http, &parsed, issuer.as_str(), true).await {
                     about.scopes = scope_list(&meta);
                 }
             }
@@ -228,6 +311,50 @@ mod tests {
         let sse = b"event: message\ndata: {\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"serverInfo\":{\"name\":\"n\"}}}\n\n";
         assert_eq!(server_info(sse).unwrap()["name"], "n");
         assert!(server_info(b"{\"error\":1}").is_none());
+    }
+
+    // Before consent, a server's metadata can't send the helper to this machine, a private
+    // network or cloud metadata: its own origin, or (for the authorization server only) a
+    // public https address.
+    #[tokio::test]
+    async fn what_a_server_names_is_fetched_only_from_its_origin_or_a_public_https_address() {
+        let server = url::Url::parse("https://mcp.example.com/mcp").unwrap();
+        let goes = async |server: &url::Url, address: &str, elsewhere: bool| destination(server, address, elsewhere).await.is_some();
+        assert!(goes(&server, "https://mcp.example.com/.well-known/oauth-protected-resource", false).await);
+        assert!(goes(&server, "https://MCP.example.com:443/icon.png", false).await);
+        // Another origin: never for the resource metadata or an icon.
+        for address in ["https://cdn.example.net/icon.png", "http://mcp.example.com/icon.png", "https://mcp.example.com:8443/x", "http://127.0.0.1:8080/admin", "http://localhost/x", "not a url"] {
+            assert!(!goes(&server, address, false).await, "{address}");
+        }
+        // The authorization server may be elsewhere, but not on this machine, a private network or a reserved range, and only over https.
+        for address in [
+            "http://127.0.0.1:8080/.well-known/oauth-authorization-server",
+            "https://127.0.0.1/x",
+            "https://localhost/x",
+            "https://10.0.0.8/x",
+            "https://192.168.1.1/x",
+            "https://172.16.0.1/x",
+            "https://169.254.169.254/latest/meta-data",
+            "https://100.64.0.1/x",
+            "https://0.0.0.0/x",
+            "https://[::1]/x",
+            "https://[::ffff:127.0.0.1]/x",
+            "https://[::ffff:10.0.0.1]/x",
+            "https://[fe80::1]/x",
+            "https://[fd00::1]/x",
+            "https://[64:ff9b::a00:1]/x",
+            "http://93.184.216.34/x",
+            "ftp://93.184.216.34/x",
+        ] {
+            assert!(!goes(&server, address, true).await, "{address}");
+        }
+        assert!(goes(&server, "https://93.184.216.34/.well-known/oauth-authorization-server", true).await);
+        assert!(goes(&server, "https://[2606:2800:220:1:248:1893:25c8:1946]/x", true).await);
+        // A server on this machine (the person configured it): its own origin, and nothing else here.
+        let local = url::Url::parse("http://127.0.0.1:3212/mcp").unwrap();
+        assert!(goes(&local, "http://127.0.0.1:3212/.well-known/oauth-protected-resource", false).await);
+        assert!(!goes(&local, "http://127.0.0.1:9000/x", true).await);
+        assert!(!goes(&local, "http://localhost:3212/x", true).await);
     }
 
     #[test]
