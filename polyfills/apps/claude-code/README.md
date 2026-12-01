@@ -213,8 +213,10 @@ Or remove it with `claude plugin uninstall mcp-apps-cli@agent-polyfill`.
   description and permissions, from the MCP `serverInfo` and the OAuth
   protected resource metadata, RFC 9728, with links to its policy and terms
   when it gives them; what it does not publish is left out, and the icon is
-  downloaded by the helper, from the server's own address only, never loaded by the page). It shows what the add-on will be able to do
-  in everyday words (with the server's own permission names in small print),
+  downloaded by the helper, from the server's own address only, never loaded by the page). It shows what the server says it can allow,
+  in everyday words (with the server's own permission names in small print):
+  these are the permissions the server publishes, not a promise of what is
+  given, which the server's own page decides next and the page says so,
   where the login is saved (a closed lock by the buttons for the
   Keychain or a passphrase-locked file, an open amber one for a plain file; hover
   for the words), and a gear that opens the details (where the login is kept and

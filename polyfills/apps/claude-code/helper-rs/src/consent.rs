@@ -25,7 +25,7 @@ button.ok{background:#2563eb;border-color:#2563eb;color:#fff}.err{background:#fd
 .tool[data-tip]:hover:after,.tool[data-tip]:focus-visible:after{content:attr(data-tip);position:absolute;bottom:calc(100% + 6px);right:0;white-space:nowrap;background:#1f2937;color:#fff;font-size:12px;padding:4px 8px;border-radius:6px;pointer-events:none}#info:checked ~ .row .gear{background:#f0f1f3;color:#1f2937}.tog:focus-visible ~ .row .gear{outline:2px solid #2563eb}\
 .tog{position:absolute;opacity:0;width:1px;height:1px}.extra{display:none;margin-top:16px;border-top:1px solid #e5e7eb;padding-top:14px}\
 #info:checked ~ .extra{display:block}\
-.plain{margin:0 0 16px;color:#374151}.more{margin-top:18px;font-size:13px;color:#6b7280}.more a{color:#2563eb}";
+.note{margin:-12px 0 20px;font-size:13px;color:#6b7280}.plain{margin:0 0 16px;color:#374151}.more{margin-top:18px;font-size:13px;color:#6b7280}.more a{color:#2563eb}";
 
 fn shell(title: &str, body: &str) -> String {
     format!("<!doctype html><html lang=\"en\"><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><title>{}</title><style>{STYLE}</style><main>{body}</main></html>", escape(title))
@@ -39,8 +39,11 @@ pub const APP: &str = "mcp-apps-cli";
 pub struct Words {
     pub heading: String,
     pub lead: String,
-    /// Above the list of permissions.
+    /// Above the list of permissions: what the server publishes that it can
+    /// allow, not what this sign-in asks for or will be given.
     pub list_heading: String,
+    /// Under the list: where what is really given gets decided.
+    pub list_note: String,
     /// In place of the list, when the server names no permissions.
     pub no_list: String,
     pub go: String,
@@ -51,7 +54,8 @@ pub fn words(title: &str) -> Words {
     Words {
         heading: format!("{APP} wants to use your {title} account"),
         lead: "A Claude Code add-on.".into(),
-        list_heading: "It will be able to:".into(),
+        list_heading: format!("{title} can allow it to:"),
+        list_note: format!("{title} says what it actually gets on the next page."),
         no_list: format!("{title} lists what it can access on the next page."),
         go: format!("Continue to {title}"),
         cancel: "Cancel",
@@ -111,7 +115,7 @@ fn permissions(about: &About, title: &str, w: &Words) -> String {
         })
         .collect();
     let heading = if w.list_heading.is_empty() { String::new() } else { format!("<p class=\"lead\">{}</p>", escape(&w.list_heading)) };
-    format!("{heading}<ul class=\"perms\">{items}</ul>")
+    format!("{heading}<ul class=\"perms\">{items}</ul><p class=\"note\">{}</p>", escape(&w.list_note))
 }
 
 /// The storage line: whether it is fine (a green check) or a warning, and its words. A
@@ -248,7 +252,7 @@ mod tests {
     #[test]
     fn with_metadata_the_page_shows_who_it_is_and_what_it_asks() {
         let html = page("docs", "https://m.example/mcp", &full(), Kind::Keychain, "t", None);
-        for needle in ["Docs &lt;Pro&gt;", "<img class=\"icon\" src=\"data:image/png;base64,AAAA\"", "<li>Search &quot;docs&quot;</li>", "href=\"https://docs.example/\"", "Privacy policy", "Terms of service", "a=1&amp;b=2", "Read your docs<small>docs:read</small>", "Confirm who you are<small>openid</small>", "<li class=\"raw\">default</li>", "<li class=\"raw\">x&lt;y</li>", "signout docs"] {
+        for needle in ["Docs &lt;Pro&gt;", "<img class=\"icon\" src=\"data:image/png;base64,AAAA\"", "<li>Search &quot;docs&quot;</li>", "href=\"https://docs.example/\"", "Privacy policy", "Terms of service", "a=1&amp;b=2", "Docs &lt;Pro&gt; can allow it to:", "Docs &lt;Pro&gt; says what it actually gets on the next page.", "Read your docs<small>docs:read</small>", "Confirm who you are<small>openid</small>", "<li class=\"raw\">default</li>", "<li class=\"raw\">x&lt;y</li>", "signout docs"] {
             assert!(html.contains(needle), "{needle}\n{html}");
         }
         assert!(!html.contains("<Pro>") && !html.contains("<script"), "{html}");

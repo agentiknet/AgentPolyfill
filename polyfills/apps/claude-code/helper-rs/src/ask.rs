@@ -34,7 +34,7 @@ impl Paint {
     }
 }
 
-/// The summary: who, what for, what it will be able to do, where the login is saved.
+/// The summary: who, what for, what the server says it can allow, where the login is saved.
 pub fn screen(name: &str, url: &str, about: &About, kind: Kind, color: bool) -> String {
     let p = Paint(color);
     let title = about.title.as_deref().unwrap_or(name);
@@ -57,7 +57,7 @@ pub fn screen(name: &str, url: &str, about: &About, kind: Kind, color: bool) -> 
                 None => out.push_str(&format!("    {} {}\n", p.green("\u{2713}"), p.dim(scope))),
             }
         }
-        out.push('\n');
+        out.push_str(&format!("  {}\n\n", p.dim(&w.list_note)));
     }
     let (good, headline) = consent::storage_status(kind);
     // A closed lock, quiet, when it is fine; an open one with a warning sign when it is not.
@@ -116,7 +116,7 @@ mod tests {
     #[test]
     fn the_screen_has_the_pages_structure_with_or_without_colour() {
         let plain = screen("docs", "https://mcp.acme.example/mcp", &about(), Kind::Keychain, false);
-        for needle in ["Acme Docs", "mcp.acme.example", "mcp-apps-cli wants to use your Acme Docs account", "A Claude Code add-on.", "It will be able to:", "\u{2713} Read your docs", "docs:read", "Confirm who you are", "\u{2713} default", "\u{1F512} Saved securely on this Mac"] {
+        for needle in ["Acme Docs", "mcp.acme.example", "mcp-apps-cli wants to use your Acme Docs account", "A Claude Code add-on.", "Acme Docs can allow it to:", "Acme Docs says what it actually gets on the next page.", "\u{2713} Read your docs", "docs:read", "Confirm who you are", "\u{2713} default", "\u{1F512} Saved securely on this Mac"] {
             assert!(plain.contains(needle), "{needle}\n{plain}");
         }
         assert!(!plain.contains('\x1b'), "{plain:?}");
