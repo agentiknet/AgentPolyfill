@@ -71,8 +71,13 @@ export function structuredFromText(server: string): boolean {
  * sign-in of its own for that server only then. Off by default.
  */
 export function ownSignIn(server: string): boolean {
+  return ownSignInServers().includes(server)
+}
+
+/** Every server the person listed under "Own sign-in (OAuth)". */
+export function ownSignInServers(): string[] {
   return String(state.settings.ownSignIn ?? '')
     .split(',')
     .map((name) => name.trim())
-    .some((name) => name !== '' && name === server)
+    .filter((name) => name !== '')
 }

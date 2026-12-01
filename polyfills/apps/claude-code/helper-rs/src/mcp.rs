@@ -51,8 +51,12 @@ pub struct Clients {
     /// The servers the person listed under "Own sign-in (OAuth)": the mod says
     /// so with each request that names a server. Empty unless it does.
     own_sign_in: std::sync::Mutex<HashSet<String>>,
-    /// The servers whose open connection carries the helper's own sign-in.
-    signed_in: std::sync::Mutex<HashSet<String>>,
+    /// The servers whose open connection carries the helper's own sign-in,
+    /// and the store each login was read from.
+    signed_in: std::sync::Mutex<HashMap<String, crate::vault::Kind>>,
+    /// For each server, a count of the changes of its place on that list: a
+    /// connection being made hears of one and is dropped.
+    sign_in_changes: std::sync::Mutex<HashMap<String, watch::Sender<u64>>>,
     ask: Asker,
 }
 
@@ -90,7 +94,8 @@ impl Clients {
             discovered: Mutex::new(HashMap::new()),
             gates: std::sync::Mutex::new(HashMap::new()),
             own_sign_in: std::sync::Mutex::new(HashSet::new()),
-            signed_in: std::sync::Mutex::new(HashSet::new()),
+            signed_in: std::sync::Mutex::new(HashMap::new()),
+            sign_in_changes: std::sync::Mutex::new(HashMap::new()),
             ask,
         }
     }
@@ -168,26 +173,54 @@ impl Clients {
         true
     }
 
-    /// Whether the person listed `server` under "Own sign-in (OAuth)", as the
-    /// mod says with each request. A change closes the connection, so the next
-    /// one is made as the setting now is: removing a name stops the use of its
-    /// token at once.
-    pub async fn set_own_sign_in(&self, server: &str, listed: bool) {
-        let changed = {
-            let mut own = self.own_sign_in.lock().unwrap();
-            if listed { own.insert(server.to_string()) } else { own.remove(server) }
-        };
-        if changed {
-            if let Some((client, _)) = self.open.lock().await.remove(server) {
-                client.cancellation_token().cancel();
-            }
-            self.signed_in.lock().unwrap().remove(server);
+    /// The servers the person listed under "Own sign-in (OAuth)", as the mod
+    /// says with every request, whichever route it is for: each server whose
+    /// place on the list changed is handled as `set_own_sign_in` does.
+    pub async fn set_own_sign_in_servers(&self, listed: &HashSet<String>) {
+        let before = self.own_sign_in.lock().unwrap().clone();
+        for server in before.symmetric_difference(listed) {
+            self.set_own_sign_in(server, listed.contains(server)).await;
         }
+    }
+
+    /// Whether the person listed `server` under "Own sign-in (OAuth)". A
+    /// change takes effect at once: a connection being made under the old
+    /// choice is dropped before it is waited for, the open one is closed (so
+    /// what was in flight on it fails, and removing a name stops the use of
+    /// its token), and what the server listed under the old choice is
+    /// forgotten: signed in, it may list other apps.
+    pub async fn set_own_sign_in(&self, server: &str, listed: bool) {
+        {
+            let mut own = self.own_sign_in.lock().unwrap();
+            let changed = if listed { own.insert(server.to_string()) } else { own.remove(server) };
+            if !changed {
+                return;
+            }
+            // Said with the list held: one connecting reads the list and hears of a change together.
+            self.sign_in_changes.lock().unwrap().entry(server.to_string()).or_insert_with(|| watch::Sender::new(0)).send_modify(|count| *count += 1);
+        }
+        // One connecting (which holds this lock) has heard, and lets go of it.
+        if let Some((client, _)) = self.open.lock().await.remove(server) {
+            client.cancellation_token().cancel();
+        }
+        self.signed_in.lock().unwrap().remove(server);
+        self.discovered.lock().await.remove(server);
     }
 
     /// Whether the open connection to `server` carries the helper's own sign-in.
     pub fn uses_own_sign_in(&self, server: &str) -> bool {
-        self.signed_in.lock().unwrap().contains(server)
+        self.signed_in.lock().unwrap().contains_key(server)
+    }
+
+    /// What to tell the person about the login the connection to `server`
+    /// carries: that it is kept somewhere other than where logins are set to
+    /// be kept (it was made before the setting changed, and is still used).
+    pub fn own_sign_in_note(&self, server: &str) -> Option<String> {
+        let kept = *self.signed_in.lock().unwrap().get(server)?;
+        let set = crate::vault::chosen(&[]).ok()?;
+        (kept != set).then(|| {
+            format!("the login is kept in the {}, not the {} that logins are set to be kept in: run `mcp-apps-cli-helper signin {server}` again to move it", kept.short(), set.short())
+        })
     }
 
     /// The entry Claude Code would use for `server`, or why none is used
@@ -206,6 +239,7 @@ impl Clients {
         // The config gate first: a name it refuses is never asked about.
         let entry = self.entry(server)?;
         let epoch = self.admit(server, given.take()).await?;
+        let mut changes = self.sign_in_changes.lock().unwrap().entry(server.to_string()).or_insert_with(|| watch::Sender::new(0)).subscribe();
         self.guarded(server, epoch, async {
             let mut open = self.open.lock().await;
             if let Some(found) = open.get(server) {
@@ -214,13 +248,22 @@ impl Clients {
             if self.revocation(server) > epoch {
                 bail!("Claude Code stopped using MCP server \"{server}\"");
             }
-            let own = self.own_sign_in.lock().unwrap().contains(server);
-            let (client, signed_in) = connect(&entry.config, &self.cwd, server, own).await.with_context(|| format!("connecting to {server}"))?;
-            if signed_in {
-                self.signed_in.lock().unwrap().insert(server.to_string());
-            } else {
-                self.signed_in.lock().unwrap().remove(server);
-            }
+            // The person's choice for this server, and from here any change of it: a
+            // connection that is slow to start is not waited for under a choice they took back.
+            let own = {
+                let own = self.own_sign_in.lock().unwrap();
+                changes.borrow_and_update();
+                own.contains(server)
+            };
+            let connected = tokio::select! {
+                connected = connect(&entry.config, &self.cwd, server, own) => connected,
+                _ = changes.changed() => bail!("the \"Own sign-in (OAuth)\" setting changed for \"{server}\" while it was connecting"),
+            };
+            let (client, signed_in) = connected.with_context(|| format!("connecting to {server}"))?;
+            match signed_in {
+                Some(store) => self.signed_in.lock().unwrap().insert(server.to_string(), store),
+                None => self.signed_in.lock().unwrap().remove(server),
+            };
             let client = Arc::new(client);
             open.insert(server.to_string(), (client.clone(), entry.scope));
             Ok((client, entry.scope))
@@ -456,9 +499,9 @@ fn sign_in_error(name: &str, config: &Value, listed: bool, error: ClientInitiali
     if wanted { anyhow!("{error:#}{}", sign_in_hint(name, listed)) } else { error }
 }
 
-/// A connection to `name`, and whether it carries the helper's own sign-in
-/// (`own`: the person listed the server for it).
-async fn connect(config: &Value, cwd: &PathBuf, name: &str, own: bool) -> Result<(RunningService<RoleClient, ClientConfig>, bool)> {
+/// A connection to `name`, and, if it carries the helper's own sign-in (`own`:
+/// the person listed the server for it), the store the login is kept in.
+async fn connect(config: &Value, cwd: &PathBuf, name: &str, own: bool) -> Result<(RunningService<RoleClient, ClientConfig>, Option<crate::vault::Kind>)> {
     let url = config.get("url").and_then(Value::as_str);
     match config::kind(config) {
         "http" => {
@@ -474,9 +517,9 @@ async fn connect(config: &Value, cwd: &PathBuf, name: &str, own: bool) -> Result
             // (each request of 2026-07-28, and the 2025 handshake and what
             // follows it). A header of the person's own wins.
             let signed_in = if own && can_sign_in(config) { crate::oauth::client(name, url).await? } else { None };
-            let used = signed_in.is_some();
+            let used = signed_in.as_ref().map(|(_, store)| *store);
             let started = match signed_in {
-                Some(auth) => client_info().serve_with_lifecycle(StreamableHttpClientTransport::with_client(auth, transport_config), lifecycle()).await,
+                Some((auth, _)) => client_info().serve_with_lifecycle(StreamableHttpClientTransport::with_client(auth, transport_config), lifecycle()).await,
                 None => client_info().serve_with_lifecycle(StreamableHttpClientTransport::from_config(transport_config), lifecycle()).await,
             };
             started.map(|service| (service, used)).map_err(|e| sign_in_error(name, config, own, e))
@@ -486,7 +529,7 @@ async fn connect(config: &Value, cwd: &PathBuf, name: &str, own: bool) -> Result
         // gets the handshake, at 2025-11-25.
         "sse" => {
             let url = url.ok_or_else(|| anyhow!("an sse server needs a url"))?;
-            Ok((client_info().serve(crate::sse::connect(url, headers(config)).await?).await?, false))
+            Ok((client_info().serve(crate::sse::connect(url, headers(config)).await?).await?, None))
         }
         _ => {
             let command = config.get("command").and_then(Value::as_str).ok_or_else(|| anyhow!("a stdio server needs a command"))?;
@@ -511,7 +554,7 @@ async fn connect(config: &Value, cwd: &PathBuf, name: &str, own: bool) -> Result
                 cmd.creation_flags(crate::win::NO_WINDOW);
             });
             let (transport, _stderr) = TokioChildProcess::builder(command).stderr(std::process::Stdio::null()).spawn()?;
-            client_info().serve_with_lifecycle(transport, lifecycle()).await.map(|service| (service, false)).map_err(startup_error)
+            client_info().serve_with_lifecycle(transport, lifecycle()).await.map(|service| (service, None)).map_err(startup_error)
         }
     }
 }
@@ -654,6 +697,31 @@ mod tests {
         assert!(sent(&elsewhere).is_empty(), "the other origin was sent {:?}", sent(&elsewhere));
     }
 
+    // Taking a server off "Own sign-in (OAuth)" (or putting it on) while a connection to it is
+    // being made: the change doesn't wait for a server that is slow to answer, and the
+    // connection made under the old choice is dropped, not used.
+    #[tokio::test]
+    async fn a_connection_being_made_is_dropped_when_the_sign_in_setting_changes() {
+        // Accepts (the system does) and never answers.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let config = json!({"mcpServers": {"slow": {"type": "http", "url": format!("http://{}/mcp", listener.local_addr().unwrap())}}}).to_string();
+        let args = Args { mcp_config: vec![config], ..Args::default() };
+        let clients = Arc::new(Clients::with_asker(args, std::env::temp_dir(), Arc::new(|_| Box::pin(async { Some(1) }))));
+        let connecting = tokio::spawn({
+            let clients = clients.clone();
+            async move { clients.discover("slow", false).await }
+        });
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        assert!(!connecting.is_finished(), "the server that never answers answered");
+        tokio::time::timeout(Duration::from_secs(5), clients.set_own_sign_in("slow", true)).await.expect("the setting waited for the slow connection");
+        let dropped = tokio::time::timeout(Duration::from_secs(5), connecting).await.expect("the connection went on").unwrap().expect_err("a server that never answers was discovered");
+        assert!(format!("{dropped:#}").contains("setting changed"), "{dropped:#}");
+        assert!(clients.open.lock().await.is_empty());
+        // The same choice said again changes nothing.
+        clients.set_own_sign_in("slow", true).await;
+        drop(listener);
+    }
+
     /// The stand-in server that needs sign-in (tests/oauth-server.mjs):
     /// its child, its url and its request log.
     struct OAuthServer {
@@ -788,8 +856,11 @@ mod tests {
             server.clients(json!({})).read_resource("docs", view.clone(), None).await.unwrap_or_else(|e| panic!("a new helper with the kept sign-in: {e:#}; {}", seen()));
             // Taking the name off the list stops the use of the token at once.
             assert!(clients.uses_own_sign_in("docs"));
+            assert!(clients.discovered.lock().await.contains_key("docs"));
             clients.set_own_sign_in("docs", false).await;
             assert!(!clients.uses_own_sign_in("docs"));
+            // What it listed while signed in is not kept for the connection that is not.
+            assert!(!clients.discovered.lock().await.contains_key("docs"), "{serves}: the signed-in tool list outlived the setting");
             let off = clients.read_resource("docs", view.clone(), None).await.expect_err("the token was used after the name was taken off the list");
             assert!(format!("{off:#}").contains("Servers that need sign-in"), "{serves}: {off:#}");
 

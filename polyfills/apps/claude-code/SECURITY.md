@@ -134,7 +134,10 @@ login that can't be read, or that the server didn't revoke, is left in place
 (`--local` deletes it without asking the server; `--url <address>` reaches the
 login of a server that has left the configuration, sending nothing). A new
 sign-in revokes the login it replaces.
-Taking the server off the setting stops the use of its tokens at once. These are the
+Taking the server off the setting stops the use of its tokens at once: the mod
+sends the list with every request to the helper, whichever it is for, and the
+helper closes the signed-in connection (one still being made included) and
+forgets what the server listed over it before doing anything else. These are the
 helper's own tokens, issued to it by the server: Claude Code's are still never
 read.
 

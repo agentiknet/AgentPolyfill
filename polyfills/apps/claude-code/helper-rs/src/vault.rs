@@ -54,6 +54,15 @@ impl Kind {
         }
     }
 
+    /// The store in a few words, for a line that says where a login is kept.
+    pub fn short(self) -> &'static str {
+        match self {
+            Kind::Keychain => "macOS Keychain",
+            Kind::Encrypted => "encrypted file",
+            Kind::File => "plain file",
+        }
+    }
+
     /// Whether this machine can keep tokens that way (the first two: macOS only for now).
     pub fn available(self) -> bool {
         match self {
@@ -131,11 +140,7 @@ impl Place {
 
     /// The same, short, for the line that says the sign-in is done.
     pub fn short(&self) -> &'static str {
-        match self {
-            Place::Keychain(_) => "macOS Keychain",
-            Place::Encrypted(..) => "encrypted file",
-            Place::File(_) => "plain file",
-        }
+        self.kind().short()
     }
 
     pub fn read(&self) -> Result<Option<Value>> {

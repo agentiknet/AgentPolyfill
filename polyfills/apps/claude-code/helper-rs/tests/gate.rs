@@ -120,7 +120,7 @@ impl World {
     }
     fn discover_with(&self, names: &[&str], listed: bool, vars: &[(&str, &str)]) -> Vec<(String, Value)> {
         let helper = Helper::start_with(self, vars);
-        let answers = names.iter().map(|n| (n.to_string(), helper.post("/discover", &json!({"server": n, "ownSignIn": listed})))).collect();
+        let answers = names.iter().map(|n| (n.to_string(), helper.post("/discover", &json!({"server": n, "ownSignInServers": if listed { vec![*n] } else { vec![] }})))).collect();
         // A started server's marker is written at once; let any that would be, be.
         std::thread::sleep(Duration::from_millis(300));
         answers
@@ -964,6 +964,9 @@ fn changing_the_store_setting_keeps_one_login_and_signout_removes_every_copy() {
     let later = w.discover_with(&["docs"], true, &[("MCP_APPS_CLI_TOKEN_STORE", "encrypted"), ("MCP_APPS_CLI_PASSPHRASE", "correct horse battery")]);
     let (_, docs) = later.iter().find(|(n, _)| n == "docs").unwrap();
     assert_eq!(docs["ok"], true, "the earlier login is not read after the setting changed: {docs}");
+    // And it is said: the login is still in the plain file, with what moves it.
+    let note = docs["ownSignInNote"].as_str().unwrap_or_default();
+    assert!(note.contains("kept in the plain file, not the encrypted file") && note.contains("mcp-apps-cli-helper signin docs"), "{docs}");
     // 2. Signing in again under the new setting: one login left, in the new store, the old one revoked.
     let before = requests().matches("POST /revoke").count();
     browser_signed_in(&[("MCP_APPS_CLI_TOKEN_STORE", "encrypted"), ("MCP_APPS_CLI_PASSPHRASE", "correct horse battery")], false);

@@ -120,20 +120,21 @@ pub fn allowed(url: &str) -> bool {
 
 /// The client for `name` at `url`, carrying its token and refreshing it, if
 /// the person signed in to it with `signin` (the caller has checked that they
-/// listed the server).
-pub async fn client(name: &str, url: &str) -> Result<Option<AuthClient<reqwest::Client>>> {
+/// listed the server), and the store the login is kept in.
+pub async fn client(name: &str, url: &str) -> Result<Option<(AuthClient<reqwest::Client>, Kind)>> {
     if !allowed(url) {
         return Ok(None);
     }
     let Some(place) = vault::kept(name, url)? else { return Ok(None) };
     let mut manager = AuthorizationManager::new(url).await.map_err(|e| anyhow!("{e}"))?;
+    let kind = place.kind();
     manager.set_credential_store(TokenStore::of(place, name, url));
     if !manager.initialize_from_store().await.map_err(|e| anyhow!("{e}"))? {
         return Ok(None);
     }
     // No redirect is followed: the token goes to the server's own url only.
     let http = reqwest::Client::builder().pool_max_idle_per_host(0).redirect(reqwest::redirect::Policy::none()).build()?;
-    Ok(Some(AuthClient::new(http, manager)))
+    Ok(Some((AuthClient::new(http, manager), kind)))
 }
 
 /// Starts the flow with the server: its metadata, a client registered, and

@@ -20,7 +20,8 @@ const FRAME = {
   ),
 }
 
-type Sent = { route: string; body: Record<string, unknown> }
+/** A request to the helper: its route, its body, and the "Own sign-in (OAuth)" list every request carries with it. */
+type Sent = { route: string; body: Record<string, unknown>; ownSignInServers?: unknown }
 
 /** The notes for the model the plugin appended to the session, as text. */
 function notesOf(session: ReturnType<typeof mock.session>): string[] {
@@ -177,8 +178,8 @@ function standIns(
   })
   on('http.fetch', async (_$, e) => {
     const route = new URL(e.url).pathname
-    const body = JSON.parse(String(e.init?.body ?? '{}')) as Record<string, unknown>
-    sent.push({ route, body })
+    const { ownSignInServers, ...body } = JSON.parse(String(e.init?.body ?? '{}')) as Record<string, unknown>
+    sent.push({ route, body, ownSignInServers })
     if (route === '/discover' && opts.holdDiscover) await opts.holdDiscover
     let answer: unknown = { ok: true }
     if (route === '/discover') {
@@ -285,8 +286,9 @@ for (const [setting, expected] of [
 }
 
 // The helper's own sign-in is opt-in the same way: the person lists the
-// server under "Own sign-in (OAuth)" (off by default), and the mod says so
-// with each request that names the server.
+// server under "Own sign-in (OAuth)" (off by default), and the mod says which
+// servers are listed with every request, so a change reaches the helper
+// whatever is asked next.
 for (const [setting, expected] of [
   [undefined, false],
   ['', false],
@@ -301,9 +303,12 @@ for (const [setting, expected] of [
     await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
     await $.tool.call({ tool: TOOL, tool_use_id: TOOL_USE_ID })
     await until(() => sent.some((s) => s.route === '/open'), () => Promise.resolve())
-    const asked = sent.filter((s) => (s.body as { server?: unknown }).server === 'vanilla')
-    expect(asked.length).toBeGreaterThan(0)
-    for (const request of asked) expect(request.body.ownSignIn).toBe(expected)
+    expect(sent.some((s) => s.body.server === 'vanilla')).toBe(true)
+    // Every request says it, not only those that name the server.
+    for (const request of sent) {
+      const listed = request.ownSignInServers
+      expect(Array.isArray(listed) && listed.includes('vanilla')).toBe(expected)
+    }
     finish()
   })
 }
@@ -1991,7 +1996,7 @@ for (const [what, matches, prewarm] of [
         const body = sent.find((s) => s.route === '/prewarm')!.body
         expect(body.server).toBe('vanilla')
         expect(body.tool).toBe('get-time')
-        expect(Object.keys(body).sort()).toEqual(['ownSignIn', 'server', 'theme', 'tool'])
+        expect(Object.keys(body).sort()).toEqual(['server', 'theme', 'tool'])
       } else {
         for (let i = 0; i < 300; i++) await Promise.resolve()
         expect(routes()).not.toContain('/prewarm')
