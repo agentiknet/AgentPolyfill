@@ -135,12 +135,11 @@ fn check_url(name: &str, url: &str) -> Result<()> {
     Ok(())
 }
 
-/// Signs in to `name` at `url` with the place already chosen: `show` is given
+/// Signs in to `name` at `url`, the tokens going to `place`: `show` is given
 /// the address the person opens (the terminal path prints it and tries the
 /// browser). Returns when the tokens are kept.
-pub async fn signin(name: &str, url: &str, kind: Kind, show: impl FnOnce(&str)) -> Result<()> {
+pub async fn signin(name: &str, url: &str, place: Place, show: impl FnOnce(&str)) -> Result<()> {
     check_url(name, url)?;
-    let place = Place::of(kind, name, url, std::env::var(PASSPHRASE_ENV).ok()).context("no folder to keep the sign-in in")?;
     prepare(&place)?;
     let listener = TcpListener::bind("127.0.0.1:0").await?;
     let port = listener.local_addr()?.port();
@@ -315,7 +314,7 @@ pub async fn signin_in_browser(name: &str, url: &str, kind: Kind, ready: impl Fn
     check_url(name, url)?;
     vault::usable(kind)?;
     // A page can't take a passphrase: an encrypted file's comes from the environment.
-    let passphrase = std::env::var(PASSPHRASE_ENV).ok().filter(|p| !p.is_empty());
+    let passphrase = vault::passphrase();
     if kind == Kind::Encrypted {
         match &passphrase {
             Some(p) => vault::check_passphrase(p)?,
@@ -403,19 +402,25 @@ pub async fn cli(args: crate::Args, words: &[String]) -> Result<()> {
     }
     // The terminal: the same question; the store is the global setting.
     vault::usable(kind)?;
-    let mut passphrase = std::env::var(PASSPHRASE_ENV).ok().filter(|p| !p.is_empty());
-    if kind == Kind::Encrypted && passphrase.is_none() {
-        if !std::io::stdin().is_terminal() {
-            bail!("a passphrase can't be asked for here: set {PASSPHRASE_ENV}");
+    let mut passphrase = vault::passphrase();
+    if kind == Kind::Encrypted {
+        // One from the environment is held to the same rule as one typed here.
+        match &passphrase {
+            Some(given) => vault::check_passphrase(given)?,
+            None => {
+                if !std::io::stdin().is_terminal() {
+                    bail!("a passphrase can't be asked for here: set {PASSPHRASE_ENV}");
+                }
+                let first = vault::prompt_passphrase("Passphrase (at least 8 characters): ")?;
+                vault::check_passphrase(&first)?;
+                if vault::prompt_passphrase("Again: ")? != first {
+                    bail!("the two passphrases differ");
+                }
+                passphrase = Some(first);
+            }
         }
-        let first = vault::prompt_passphrase("Passphrase (at least 8 characters): ")?;
-        vault::check_passphrase(&first)?;
-        if vault::prompt_passphrase("Again: ")? != first {
-            bail!("the two passphrases differ");
-        }
-        passphrase = Some(first);
     }
-    let place = Place::of(kind, name, &url, passphrase.clone()).context("no folder to keep the sign-in in")?;
+    let place = Place::of(kind, name, &url, passphrase).context("no folder to keep the sign-in in")?;
     if !assumed && !std::io::stdin().is_terminal() {
         bail!("signin asks a question: run it in a terminal, or pass --yes (or set MCP_APPS_CLI_SIGNIN_YES=1)");
     }
@@ -442,12 +447,7 @@ pub async fn cli(args: crate::Args, words: &[String]) -> Result<()> {
         }
     }
     println!();
-    // The passphrase is read from the environment inside `signin`.
-    if let Some(p) = &passphrase {
-        // SAFETY: nothing else runs yet that reads the environment.
-        unsafe { std::env::set_var(PASSPHRASE_ENV, p) };
-    }
-    signin(name, &url, kind, |address| {
+    signin(name, &url, place.clone(), |address| {
         println!("Open this address to sign in to {name}:\n{address}");
         if std::env::var_os("MCP_APPS_CLI_NO_BROWSER").is_none() {
             open_browser(address);

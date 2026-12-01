@@ -115,8 +115,9 @@ fn permissions(about: &About, title: &str, w: &Words) -> String {
 }
 
 /// The storage line: whether it is fine (a green check) or a warning, and its words. A
-/// passphrase-locked file is as safe as the Keychain (the same strong encryption), so it is
-/// green too; only the plain file is a warning.
+/// passphrase-locked file is encrypted where it is kept, so it is green too (it is not the
+/// Keychain's equal: whatever is started with the passphrase in its environment can open
+/// it, which the details say); only the plain file is a warning.
 pub fn storage_status(kind: Kind) -> (bool, &'static str) {
     match kind {
         Kind::Keychain => (true, "Saved securely on this Mac"),
@@ -147,8 +148,8 @@ pub fn render(open: bool, name: &str, url: &str, about: &About, kind: Kind, toke
     let (url, name_html, token) = (escape(url), escape(name), escape(token));
     let error = problem.map(|p| format!("<p class=\"err\">{}</p>", escape(p))).unwrap_or_default();
     let checked = if open || problem.is_some() { " checked" } else { "" };
-    // A closed lock for the Keychain and a passphrase-locked file (the same strong
-    // encryption); an open one, with a touch of amber, only for the plain file.
+    // A closed lock for the Keychain and a passphrase-locked file (both encrypted where
+    // they are kept); an open one, with a touch of amber, only for the plain file.
     let (good, headline) = storage_status(kind);
     let lock = format!(
         "<span class=\"tool{}\" tabindex=\"0\" role=\"img\" data-tip=\"{headline}\" aria-label=\"{headline}\">{}</span>",
@@ -158,7 +159,7 @@ pub fn render(open: bool, name: &str, url: &str, about: &About, kind: Kind, toke
     let gear = format!("<label for=\"info\" class=\"tool gear\" data-tip=\"Settings and details\" aria-label=\"Settings and details\">{GEAR}</label>");
     let saved = match kind {
         Kind::Keychain => "Saved in the Keychain, the password vault of your Mac.",
-        Kind::Encrypted => "Saved in a file locked with your passphrase.",
+        Kind::Encrypted => "Saved in a file locked with your passphrase. Any program started with that passphrase in its environment can open it.",
         Kind::File => "Saved in a plain file, not encrypted.",
     };
     let mut links = Vec::new();

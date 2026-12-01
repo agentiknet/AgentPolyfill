@@ -807,6 +807,19 @@ fn signout_says_when_the_server_cannot_revoke() {
     let _ = child.wait();
 }
 
+// The passphrase of an encrypted sign-in stays with the helper: a process it
+// starts (here a stdio server) doesn't find it in its environment.
+#[test]
+fn the_passphrase_is_not_handed_to_the_processes_the_helper_starts() {
+    let w = World::new("passphrase-env");
+    let seen = w.marker("seen-passphrase");
+    std::fs::create_dir_all(seen.parent().unwrap()).unwrap();
+    let script = "require('fs').writeFileSync(process.argv[1], String(process.env.MCP_APPS_CLI_PASSPHRASE))";
+    w.claude_json(json!({"local": {"command": "node", "args": ["-e", script, seen.to_string_lossy()]}}), json!({}));
+    let _ = w.discover_with(&["local"], false, &[("MCP_APPS_CLI_PASSPHRASE", "correct horse battery")]);
+    assert_eq!(std::fs::read_to_string(&seen).expect("the stdio server ran"), "undefined");
+}
+
 /// `signin docs` in its browser mode: the consent page's address from its output, and its process.
 fn browser_signin(w: &World, file_store: bool) -> (std::process::Child, String, std::io::Lines<BufReader<std::process::ChildStdout>>) {
     browser_signin_with(w, file_store, &[])

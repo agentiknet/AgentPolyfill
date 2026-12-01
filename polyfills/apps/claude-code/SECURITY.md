@@ -115,7 +115,14 @@ option only (`--token-store file`), where the file's mode is what protects it,
 as for the view stores. One entry for each server and address, so a token is
 sent only to the address it was issued for. There is no silent fall back from
 one store to another. A session's helper opens an encrypted file with the
-passphrase in `MCP_APPS_CLI_PASSPHRASE`, which it reads and doesn't keep. A
+passphrase in `MCP_APPS_CLI_PASSPHRASE`: it takes the variable out of its own
+environment as it starts, before it starts anything else, so no process it
+starts (a stdio MCP server, Chrome, the person's browser) is handed it, and
+keeps it in memory for as long as it runs (a refreshed token is written
+again). Any other program started from the environment the person set it in,
+Claude Code's own MCP servers included, can read it there and so open the
+file: the encrypted file protects the tokens at rest, and is not the
+Keychain's equal. A
 connection that carries a token follows no redirect, and says once a session,
 in the debug log, that it is using its own sign-in. `signout <server>` asks the
 server to revoke the tokens where it offers that (RFC 7009) and deletes them;

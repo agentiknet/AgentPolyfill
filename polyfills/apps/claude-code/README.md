@@ -229,7 +229,13 @@ Or remove it with `claude plugin uninstall mcp-apps-cli@agent-polyfill`.
   With `encrypted`, `signin` needs the passphrase too (the page can't take
   one): set `MCP_APPS_CLI_PASSPHRASE`. A file encrypted with a passphrase can't
   be opened by a session's helper unless it has the passphrase: set it in the
-  environment you start Claude Code from (the helper can't ask). The Keychain
+  environment you start Claude Code from (the helper can't ask). The helper
+  takes it out of its own environment as it starts, so the processes it starts
+  (stdio MCP servers, Chrome) aren't handed it, and keeps it in memory while it
+  runs. Everything else started from that same environment, Claude Code's own
+  MCP servers included, can still read it there: the passphrase protects the
+  file at rest, not from those programs, and the Keychain is the stronger
+  choice. A passphrase needs at least 8 characters, wherever it comes from. The Keychain
   needs nothing. It works with a server of MCP 2026-07-28 and with one of the
   2025 revisions, only for `streamable-http` servers (not the older `sse`
   ones), only servers that register clients themselves (dynamic client

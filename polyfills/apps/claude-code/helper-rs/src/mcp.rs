@@ -701,7 +701,8 @@ mod tests {
         }
         /// The person signing in: the address `signin` shows is opened as a browser would.
         async fn sign_in(&self) -> anyhow::Result<()> {
-            crate::oauth::signin("docs", &self.url, crate::vault::Kind::File, |address| {
+            let place = crate::vault::Place::of(crate::vault::Kind::File, "docs", &self.url, None).unwrap();
+            crate::oauth::signin("docs", &self.url, place, |address| {
                 let address = address.to_string();
                 tokio::spawn(async move {
                     let _ = reqwest::get(address).await;

@@ -91,6 +91,9 @@ pub struct Helper {
 }
 
 fn main() -> Result<()> {
+    // Before anything else is started: the passphrase of an encrypted sign-in
+    // leaves the environment, so no child process is handed it (vault.rs).
+    vault::take_passphrase();
     // `--reap <helper pid> <chrome pid>`: the watcher started beside Chrome
     // (see tmp::reap); nothing else of the helper runs in it.
     let words: Vec<String> = std::env::args().collect();

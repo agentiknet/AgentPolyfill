@@ -17,6 +17,25 @@ const SERVICE: &str = "mcp-apps-cli";
 /// where nobody can be asked (a session's helper).
 pub const PASSPHRASE_ENV: &str = "MCP_APPS_CLI_PASSPHRASE";
 
+/// The passphrase this process was started with, if any.
+static PASSPHRASE: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+
+/// Takes the passphrase out of the environment, first thing in `main`: it is
+/// kept in this process's memory for as long as it runs (a token that is
+/// refreshed is written again), and nothing the helper starts later (a stdio
+/// MCP server, Chrome, a browser) finds it in the environment it is given.
+pub fn take_passphrase() {
+    let found = std::env::var(PASSPHRASE_ENV).ok().filter(|p| !p.is_empty());
+    // SAFETY: `main` calls this before it starts any thread.
+    unsafe { std::env::remove_var(PASSPHRASE_ENV) };
+    let _ = PASSPHRASE.set(found);
+}
+
+/// The passphrase the process was started with (`take_passphrase`).
+pub fn passphrase() -> Option<String> {
+    PASSPHRASE.get_or_init(|| std::env::var(PASSPHRASE_ENV).ok().filter(|p| !p.is_empty())).clone()
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Kind {
     Keychain,
@@ -171,7 +190,7 @@ fn kinds_in_order(set: Option<Kind>) -> Vec<Kind> {
 /// set first, then the others (Keychain, encrypted file, plain file), so a
 /// login made before the setting was changed is still found.
 pub fn all_kept(name: &str, url: &str) -> Vec<Place> {
-    let passphrase = std::env::var(PASSPHRASE_ENV).ok();
+    let passphrase = passphrase();
     kinds_in_order(asked(&[]).ok().flatten()).iter().filter(|k| k.available()).filter_map(|k| Place::of(*k, name, url, passphrase.clone())).filter(Place::exists).collect()
 }
 
