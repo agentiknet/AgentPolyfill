@@ -224,7 +224,9 @@ Or remove it with `claude plugin uninstall mcp-apps-cli@agent-polyfill`.
   kept is one setting for every server: `MCP_APPS_CLI_TOKEN_STORE`
   (`keychain`, the default, `encrypted` or `file`), or `--token-store` for one
   run. The page only says what is set. There is no silent fall back: if the Keychain isn't
-  available, `signin` says so and what to use instead.
+  available (or can't be read later, in a session), the helper says so and what
+  to use instead, and never picks a plain file, or an older login in another
+  store, for you.
 
   With `encrypted`, `signin` needs the passphrase too (the page can't take
   one): set `MCP_APPS_CLI_PASSPHRASE`. A file encrypted with a passphrase can't

@@ -97,7 +97,7 @@ pub async fn client(name: &str, url: &str) -> Result<Option<AuthClient<reqwest::
     if !allowed(url) {
         return Ok(None);
     }
-    let Some(place) = vault::kept(name, url) else { return Ok(None) };
+    let Some(place) = vault::kept(name, url)? else { return Ok(None) };
     let mut manager = AuthorizationManager::new(url).await.map_err(|e| anyhow!("{e}"))?;
     manager.set_credential_store(TokenStore { place });
     if !manager.initialize_from_store().await.map_err(|e| anyhow!("{e}"))? {
@@ -493,7 +493,7 @@ async fn revoke(name: &str, url: &str, place: &Place) -> String {
 pub async fn signout(args: crate::Args, words: &[String]) -> Result<()> {
     let (name, url) = target(&args, words)?;
     // Wherever it is kept: a login made before the store setting changed counts too.
-    let places = vault::all_kept(&name, &url);
+    let places = vault::all_kept(&name, &url)?;
     if places.is_empty() {
         println!("Not signed in to {name}: nothing to delete.");
         return Ok(());
@@ -514,7 +514,14 @@ pub async fn signout(args: crate::Args, words: &[String]) -> Result<()> {
 /// login is active. One that can't be opened (an encrypted file without its
 /// passphrase) is left alone, and said.
 async fn retire_others(name: &str, url: &str, kept: &Place) {
-    for place in vault::all_kept(name, url).into_iter().filter(|p| p.kind() != kept.kind()) {
+    let others = match vault::all_kept(name, url) {
+        Ok(places) => places,
+        Err(why) => {
+            println!("Whether an earlier login is kept elsewhere could not be checked: {why:#}");
+            return;
+        }
+    };
+    for place in others.into_iter().filter(|p| p.kind() != kept.kind()) {
         if let Err(why) = place.read() {
             println!("An earlier login in the {} was left in place: {why:#}", place.short());
             continue;

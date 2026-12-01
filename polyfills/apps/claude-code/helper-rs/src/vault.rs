@@ -2,7 +2,8 @@
 //! the macOS Keychain (called directly), a file encrypted with a passphrase
 //! (AES-256-GCM, a key from PBKDF2-HMAC-SHA256), or, only when asked, a file
 //! only the person can read, not encrypted. macOS only for now: elsewhere only
-//! the plain file is offered. There is no silent fall back from one to another.
+//! the plain file can be used, and only when the person asks for it. There is
+//! no silent fall back from one to another.
 
 use std::path::PathBuf;
 
@@ -66,14 +67,21 @@ impl Kind {
 
 /// The store the person asked for, if they did: the flag wins over the environment.
 pub fn asked(words: &[String]) -> Result<Option<Kind>> {
+    asked_with(words, std::env::var("MCP_APPS_CLI_TOKEN_STORE").ok())
+}
+
+/// The same, `set` being what `MCP_APPS_CLI_TOKEN_STORE` holds.
+fn asked_with(words: &[String], set: Option<String>) -> Result<Option<Kind>> {
     let flag = words.iter().position(|w| w == "--token-store").and_then(|i| words.get(i + 1)).cloned();
-    flag.or_else(|| std::env::var("MCP_APPS_CLI_TOKEN_STORE").ok().filter(|v| !v.is_empty())).map(|v| Kind::parse(&v)).transpose()
+    flag.or_else(|| set.filter(|v| !v.is_empty())).map(|v| Kind::parse(&v)).transpose()
 }
 
 /// Where logins are kept: the same for every server, set once with `--token-store`
-/// or `MCP_APPS_CLI_TOKEN_STORE`; else the Keychain where there is one, else a file.
+/// or `MCP_APPS_CLI_TOKEN_STORE`; else the Keychain, everywhere. Where there is
+/// none, `usable` refuses and says how to ask for another store: a plain file
+/// is never chosen for the person.
 pub fn chosen(words: &[String]) -> Result<Kind> {
-    Ok(asked(words)?.unwrap_or(if Kind::Keychain.available() { Kind::Keychain } else { Kind::File }))
+    Ok(asked(words)?.unwrap_or(Kind::Keychain))
 }
 
 /// The folder for the files: `$MCP_APPS_CLI_OAUTH_DIR` if it is set (the
@@ -167,11 +175,12 @@ impl Place {
         }
     }
 
-    /// Whether tokens are kept here (an encrypted file counts without being opened).
-    pub fn exists(&self) -> bool {
+    /// Whether tokens are kept here (an encrypted file counts without being
+    /// opened). A Keychain that can't be looked in is an error, not a no.
+    pub fn exists(&self) -> Result<bool> {
         match self {
-            Place::File(path) | Place::Encrypted(path, _) => path.is_file(),
-            Place::Keychain(_) => matches!(self.read(), Ok(Some(_))),
+            Place::File(path) | Place::Encrypted(path, _) => Ok(path.is_file()),
+            Place::Keychain(account) => keychain_has(account),
         }
     }
 }
@@ -188,15 +197,24 @@ fn kinds_in_order(set: Option<Kind>) -> Vec<Kind> {
 
 /// Every place a sign-in to one server at one url is kept: the store that is
 /// set first, then the others (Keychain, encrypted file, plain file), so a
-/// login made before the setting was changed is still found.
-pub fn all_kept(name: &str, url: &str) -> Vec<Place> {
+/// login made before the setting was changed is still found. A store that
+/// can't be looked in (the Keychain refusing) is an error: the caller doesn't
+/// go on as if nothing were kept there.
+pub fn all_kept(name: &str, url: &str) -> Result<Vec<Place>> {
     let passphrase = passphrase();
-    kinds_in_order(asked(&[]).ok().flatten()).iter().filter(|k| k.available()).filter_map(|k| Place::of(*k, name, url, passphrase.clone())).filter(Place::exists).collect()
+    let mut found = Vec::new();
+    for kind in kinds_in_order(asked(&[]).ok().flatten()).into_iter().filter(|k| k.available()) {
+        let Some(place) = Place::of(kind, name, url, passphrase.clone()) else { continue };
+        if place.exists()? {
+            found.push(place);
+        }
+    }
+    Ok(found)
 }
 
 /// The place a sign-in is read from: the first of `all_kept`.
-pub fn kept(name: &str, url: &str) -> Option<Place> {
-    all_kept(name, url).into_iter().next()
+pub fn kept(name: &str, url: &str) -> Result<Option<Place>> {
+    Ok(all_kept(name, url)?.into_iter().next())
 }
 
 /// Refuses early, and says what to do, if `kind` can't be used here.
@@ -359,6 +377,19 @@ fn keychain_find(account: &str, want_password: bool) -> Result<Option<(Option<St
     Ok(Some((password, item)))
 }
 
+/// Whether there is an item for `account`: found or not, or why the Keychain couldn't say.
+#[cfg(target_os = "macos")]
+fn keychain_has(account: &str) -> Result<bool> {
+    match keychain_find(account, false)? {
+        Some((_, item)) => {
+            // SAFETY: the item reference is ours to release.
+            unsafe { mac::CFRelease(item) };
+            Ok(true)
+        }
+        None => Ok(false),
+    }
+}
+
 #[cfg(target_os = "macos")]
 fn keychain_get(account: &str) -> Result<Option<String>> {
     match keychain_find(account, true)? {
@@ -399,6 +430,10 @@ fn keychain_delete(account: &str) -> Result<()> {
 }
 
 #[cfg(not(target_os = "macos"))]
+fn keychain_has(_: &str) -> Result<bool> {
+    bail!("the Keychain is only used on macOS")
+}
+#[cfg(not(target_os = "macos"))]
 fn keychain_get(_: &str) -> Result<Option<String>> {
     bail!("the Keychain is only used on macOS")
 }
@@ -418,18 +453,17 @@ mod tests {
     // The store the person asked for: nothing unless they say; the flag wins; anything else is refused.
     #[test]
     fn the_token_store_is_asked_for_by_flag_or_environment() {
-        let words = |text: &str| text.split_whitespace().map(str::to_string).collect::<Vec<_>>();
-        // SAFETY: the only test that sets it.
-        unsafe { std::env::remove_var("MCP_APPS_CLI_TOKEN_STORE") };
-        assert_eq!(asked(&words("h signin demo")).unwrap(), None);
-        assert_eq!(asked(&words("h signin demo --token-store keychain")).unwrap(), Some(Kind::Keychain));
-        assert_eq!(asked(&words("h signin demo --token-store encrypted")).unwrap(), Some(Kind::Encrypted));
-        assert_eq!(asked(&words("h signin demo --token-store file")).unwrap(), Some(Kind::File));
-        assert!(asked(&words("h signin demo --token-store usb")).is_err());
-        unsafe { std::env::set_var("MCP_APPS_CLI_TOKEN_STORE", "file") };
-        assert_eq!(asked(&words("h signin demo")).unwrap(), Some(Kind::File));
-        assert_eq!(asked(&words("h signin demo --token-store keychain")).unwrap(), Some(Kind::Keychain));
-        unsafe { std::env::remove_var("MCP_APPS_CLI_TOKEN_STORE") };
+        // The environment's value is handed in: the test changes nothing another test reads.
+        let asked = |text: &str, set: Option<&str>| asked_with(&text.split_whitespace().map(str::to_string).collect::<Vec<_>>(), set.map(str::to_string));
+        assert_eq!(asked("h signin demo", None).unwrap(), None);
+        assert_eq!(asked("h signin demo", Some("")).unwrap(), None);
+        assert_eq!(asked("h signin demo --token-store keychain", None).unwrap(), Some(Kind::Keychain));
+        assert_eq!(asked("h signin demo --token-store encrypted", None).unwrap(), Some(Kind::Encrypted));
+        assert_eq!(asked("h signin demo --token-store file", None).unwrap(), Some(Kind::File));
+        assert!(asked("h signin demo --token-store usb", None).is_err());
+        assert_eq!(asked("h signin demo", Some("file")).unwrap(), Some(Kind::File));
+        assert_eq!(asked("h signin demo --token-store keychain", Some("file")).unwrap(), Some(Kind::Keychain));
+        assert!(asked("h signin demo", Some("usb")).is_err());
     }
 
     #[test]
@@ -460,7 +494,7 @@ mod tests {
         place.write(&value).unwrap();
         assert_ne!(std::fs::read_to_string(&path).unwrap(), on_disk);
         place.delete().unwrap();
-        assert!(!place.exists());
+        assert!(!place.exists().unwrap());
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -470,7 +504,7 @@ mod tests {
     #[ignore = "uses the macOS Keychain"]
     fn tokens_round_trip_through_the_macos_keychain() {
         let place = Place::of(Kind::Keychain, "demo", &format!("https://example.com/{}", std::process::id()), None).unwrap();
-        assert!(!place.exists());
+        assert!(!place.exists().unwrap());
         let value = serde_json::json!({"client_id": "c", "token_response": {"access_token": "a".repeat(3000), "refresh_token": "r"}});
         place.write(&value).expect("the Keychain keeps the tokens");
         assert_eq!(place.read().unwrap(), Some(value));
@@ -479,7 +513,7 @@ mod tests {
         place.write(&again).unwrap();
         assert_eq!(place.read().unwrap(), Some(again));
         place.delete().unwrap();
-        assert!(!place.exists());
+        assert!(!place.exists().unwrap());
         place.delete().expect("deleting what is gone is not an error");
     }
 
